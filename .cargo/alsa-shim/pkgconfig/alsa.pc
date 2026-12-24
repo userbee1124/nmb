@@ -1,0 +1,9 @@
+prefix=/usr
+libdir=${pcfiledir}/../lib
+includedir=/usr/include
+
+Name: alsa
+Description: Advanced Linux Sound Architecture (runtime library shim)
+Version: 1.2.11
+Libs: -L${libdir} -lasound
+Cflags:

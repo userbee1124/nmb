@@ -1,0 +1,12 @@
+[package]
+name = "nmb"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+rodio = "0.21"
+rfd = "0.15"
+walkdir = "2.5"
+lofty = "0.26"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
