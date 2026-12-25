@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod config;
+mod covers;
 mod models;
 mod soundcloud;
 mod storage;
@@ -9,7 +10,6 @@ mod youtube;
 
 use app::MusicApp;
 use eframe::egui;
-use theme::Theme;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -23,7 +23,7 @@ fn main() -> eframe::Result {
         "NMB Music Player",
         options,
         Box::new(|cc| {
-            let theme = Theme::dark();
+            let theme = storage::load_config().theme;
             theme.apply(&cc.egui_ctx);
             Ok(Box::new(MusicApp::new(theme)))
         }),

@@ -311,6 +311,34 @@ fn value_duration(value: &serde_json::Value) -> Option<f64> {
     (duration.is_finite() && duration > 0.0).then_some(duration)
 }
 
+fn extract_thumbnail(value: &serde_json::Value) -> Option<String> {
+    if let Some(thumbnail) = value.get("thumbnail") {
+        if let Some(url) = thumbnail.as_str() {
+            let url = url.trim();
+            if !url.is_empty() {
+                return Some(url.to_owned());
+            }
+        }
+        if let Some(url) = thumbnail
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            return Some(url.to_owned());
+        }
+    }
+    let thumbnails = value.get("thumbnails")?.as_array()?;
+    let first = thumbnails.first()?;
+    first
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| first.as_str())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+}
+
 fn entry_to_track(entry: &serde_json::Value) -> Option<Track> {
     if !entry.is_object() {
         return None;
@@ -331,6 +359,7 @@ fn entry_to_track(entry: &serde_json::Value) -> Option<Track> {
         duration_secs,
         source: TrackSource::YouTube(video_id),
         cover_art: None,
+        cover_url: extract_thumbnail(entry),
     })
 }
 

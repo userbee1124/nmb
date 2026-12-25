@@ -22,10 +22,14 @@ pub struct Track {
     pub artist: String,
     pub duration_secs: u32,
     pub source: TrackSource,
-    /// Байты обложки (JPEG/PNG/…), извлечённые из тегов файла.
-    /// В JSON не сохраняются и при загрузке восстанавливаются пустыми.
+    /// Байты обложки (JPEG/PNG/…). В JSON не сохраняются: локальная
+    /// обложка лениво читается через lofty только для текущего трека.
     #[serde(skip)]
+    #[allow(dead_code)]
     pub cover_art: Option<Arc<[u8]>>,
+    /// URL обложки SoundCloud/YouTube (для старых JSON отсутствует).
+    #[serde(default)]
+    pub cover_url: Option<String>,
 }
 
 /// Активная вкладка приложения.
@@ -38,6 +42,7 @@ pub enum Tab {
     Queue,
     Playlists,
     History,
+    Settings,
 }
 
 impl Tab {
@@ -50,6 +55,7 @@ impl Tab {
             Tab::Queue => "Очередь",
             Tab::Playlists => "Плейлисты",
             Tab::History => "История",
+            Tab::Settings => "Настройки",
         }
     }
 
@@ -62,6 +68,7 @@ impl Tab {
             Tab::Queue => "Поиск в очереди…",
             Tab::Playlists => "Название нового плейлиста…",
             Tab::History => "Поиск в истории…",
+            Tab::Settings => "Настройки",
         }
     }
 }

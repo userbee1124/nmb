@@ -1,7 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender, Receiver};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
@@ -13,6 +12,7 @@ use walkdir::WalkDir;
 
 use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent};
 use crate::config::AppConfig;
+use crate::covers;
 use crate::models::{format_time, PlayerState, Tab, Track, TrackSource};
 use crate::soundcloud;
 use crate::storage::{self, Playlist};
@@ -61,8 +61,14 @@ pub struct MusicApp {
     error: Option<String>,
     /// Есть ли активный поток в аудио-движке для текущего трека.
     started: bool,
-    /// Кэш обложек по пути к файлу (`None` — обложки нет или не декодируется).
-    cover_cache: HashMap<PathBuf, Option<TextureHandle>>,
+    /// Текущая обложка для нижней панели плеера.
+    current_cover: Option<TextureHandle>,
+    /// Ключ трека/URL, для которого запрошена текущая обложка.
+    cover_track_key: Option<String>,
+    cover_request_id: u64,
+    is_loading_cover: bool,
+    cover_tx: Sender<(u64, Option<Vec<u8>>)>,
+    cover_rx: Receiver<(u64, Option<Vec<u8>>)>,
     /// Пользователь в данный момент перетаскивает ползунок прогресса.
     seeking: bool,
     /// Предыдущий запуск завершился ошибкой — не автопереключаем трек.
@@ -159,6 +165,7 @@ impl MusicApp {
         let (sc_search_tx, sc_search_rx) = mpsc::channel();
         let (sc_cache_tx, sc_cache_rx) = mpsc::channel();
         let (local_scan_tx, local_scan_rx) = mpsc::channel();
+        let (cover_tx, cover_rx) = mpsc::channel();
 
         let folders = config.local_folders.clone();
         let is_scanning_local = !folders.is_empty();
@@ -184,7 +191,12 @@ impl MusicApp {
             active_input_tab: None,
             error: None,
             started: false,
-            cover_cache: HashMap::new(),
+            current_cover: None,
+            cover_track_key: None,
+            cover_request_id: 0,
+            is_loading_cover: false,
+            cover_tx,
+            cover_rx,
             seeking: false,
             had_audio_error: false,
             config,
@@ -258,26 +270,48 @@ impl MusicApp {
         }
     }
 
-    /// Возвращает текстуру обложки трека: декодирует байты и кэширует результат.
-    fn cover_texture(&mut self, ctx: &egui::Context, track: &Track) -> Option<TextureHandle> {
-        let TrackSource::Local(path) = &track.source else {
-            return None;
+    /// Запускает фоновую загрузку обложки при смене текущего трека.
+    fn ensure_cover_loading(&mut self, track: Option<&Track>) {
+        let key = track.map(track_cover_key);
+        if key == self.cover_track_key {
+            return;
+        }
+        self.cover_request_id = self.cover_request_id.wrapping_add(1);
+        self.cover_track_key = key;
+        self.current_cover = None;
+        self.is_loading_cover = false;
+
+        let Some(track) = track.cloned() else {
+            return;
         };
-        if let Some(cached) = self.cover_cache.get(path) {
-            return cached.clone();
+        let should_load = matches!(track.source, TrackSource::Local(_))
+            || track
+                .cover_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty());
+        if !should_load {
+            return;
         }
 
-        let texture = track.cover_art.as_deref().and_then(|bytes| {
-            let decoded = image::load_from_memory(bytes).ok()?;
-            let rgba = decoded.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-            let name = format!("cover:{}", path.display());
-            Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
+        let request_id = self.cover_request_id;
+        let tx = self.cover_tx.clone();
+        self.is_loading_cover = true;
+        std::thread::spawn(move || {
+            let bytes = covers::load_cover_bytes(&track);
+            let _ = tx.send((request_id, bytes));
         });
+    }
 
-        self.cover_cache.insert(path.clone(), texture.clone());
-        texture
+    fn drain_cover_events(&mut self, ctx: &egui::Context) {
+        while let Ok((request_id, bytes)) = self.cover_rx.try_recv() {
+            if request_id != self.cover_request_id {
+                continue;
+            }
+            self.is_loading_cover = false;
+            self.current_cover = bytes
+                .as_deref()
+                .and_then(|bytes| cover_texture_from_bytes(ctx, bytes, request_id));
+        }
     }
 
     fn play_local_file(&mut self, path: PathBuf) {
@@ -305,6 +339,7 @@ impl MusicApp {
         self.config.repeat_one = self.player.repeat_one;
         self.config.cookies_browser = self.cookies_browser.clone();
         self.config.cookies_file = self.cookies_file.clone();
+        self.config.theme = self.theme;
         if let Err(err) = storage::save_config(&self.config) {
             eprintln!("[nmb] не удалось сохранить настройки: {err}");
         }
@@ -370,9 +405,7 @@ impl MusicApp {
                 }
             }
         }
-        if changed {
-            self.cover_cache.clear();
-        }
+        let _ = changed;
     }
 
     /// Отправляет команду Play для текущего трека.
@@ -684,6 +717,7 @@ impl MusicApp {
             Tab::Queue => None,
             Tab::Playlists => Some(self.selected_playlist_tracks()),
             Tab::History => Some(self.history.clone()),
+            Tab::Settings => None,
         };
         if let Some(tracks) = active_tracks {
             if let Some(next_index) =
@@ -806,7 +840,6 @@ impl MusicApp {
             ));
         } else {
             self.error = None;
-            self.cover_cache.clear();
         }
     }
 
@@ -814,9 +847,7 @@ impl MusicApp {
     fn bottom_player(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
         let current = self.current_track().cloned();
-        let cover_texture = current
-            .as_ref()
-            .and_then(|track| self.cover_texture(ctx, track));
+        let cover_texture = self.current_cover.clone();
         let duration_secs = current
             .as_ref()
             .map(|track| track.duration_secs)
@@ -827,17 +858,17 @@ impl MusicApp {
         };
 
         egui::TopBottomPanel::bottom("bottom_player")
-            .exact_height(80.0)
+            .exact_height(92.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(Frame::none().fill(theme.bg_player))
+            .frame(Frame::none().fill(theme.bg_secondary))
             .show(ctx, |ui| {
                 // Тонкая линия-разделитель ровно по верхнему краю панели.
                 let panel_rect = ui.max_rect();
                 ui.painter().hline(
                     panel_rect.x_range(),
                     panel_rect.top() + 0.5,
-                    Stroke::new(1.0_f32, theme.separator),
+                    Stroke::new(1.0_f32, theme.separator()),
                 );
 
                 Frame::none()
@@ -851,8 +882,8 @@ impl MusicApp {
                                 egui::vec2(info_col_w, col_h),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
+                                    let cover_size = egui::vec2(60.0, 60.0);
                                     if let Some(texture) = &cover_texture {
-                                        let cover_size = egui::vec2(44.0, 44.0);
                                         ui.add(
                                             egui::Image::new(
                                                 egui::load::SizedTexture::new(
@@ -861,19 +892,20 @@ impl MusicApp {
                                                 ),
                                             )
                                             .fit_to_exact_size(cover_size)
-                                            .rounding(Rounding::same(theme.radius_md)),
+                                            .rounding(Rounding::same(theme.radius_md())),
                                         );
                                     } else {
                                         Frame::none()
-                                            .fill(theme.accent)
-                                            .rounding(Rounding::same(theme.radius_md))
+                                            .fill(theme.surface)
+                                            .stroke(Stroke::new(1.0_f32, theme.separator()))
+                                            .rounding(Rounding::same(theme.radius_md()))
                                             .show(ui, |ui| {
                                                 ui.add_sized(
-                                                    [44.0, 44.0],
+                                                    [60.0, 60.0],
                                                     Label::new(
                                                         RichText::new("♪")
-                                                            .size(22.0)
-                                                            .color(Color32::WHITE),
+                                                            .size(24.0)
+                                                            .color(theme.text_muted),
                                                     ),
                                                 );
                                             });
@@ -893,7 +925,7 @@ impl MusicApp {
                                                     RichText::new(title)
                                                         .size(14.0)
                                                         .strong()
-                                                        .color(theme.text),
+                                                        .color(theme.text_primary),
                                                 )
                                                 .selectable(false)
                                                 .truncate(),
@@ -919,62 +951,114 @@ impl MusicApp {
                                 egui::vec2(controls_col_w, controls_col_h),
                                 Layout::top_down(Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.add_space(8.0);
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                                    ui.add_space(12.0);
 
-                                    // 36 + 8 + 40 + 8 + 36 = 128
+                                    // 30 + 38 + 30 + 30 + 30 + 4 * 6 = 182
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(128.0, 40.0),
+                                        egui::vec2(182.0, 38.0),
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
-                                            let prev = ui.add_sized(
-                                                [36.0, 36.0],
-                                                Button::new(
-                                                    RichText::new("⏮")
-                                                        .size(16.0)
-                                                        .color(theme.text),
+                                            let prev = ui
+                                                .add_sized(
+                                                    [30.0, 30.0],
+                                                    Button::new(
+                                                        RichText::new("⏮")
+                                                            .size(15.0)
+                                                            .color(theme.text_primary),
+                                                    )
+                                                    .stroke(Stroke::NONE)
+                                                    .rounding(Rounding::same(theme.radius_md())),
                                                 )
-                                                .stroke(Stroke::NONE)
-                                                .rounding(Rounding::same(theme.radius_md)),
-                                            );
+                                                .on_hover_text("Предыдущий трек");
                                             if prev.clicked() {
                                                 self.skip(-1);
                                             }
 
                                             let play_glyph =
                                                 if self.player.is_playing { "⏸" } else { "▶" };
-                                            let play = ui.add_sized(
-                                                [40.0, 40.0],
-                                                Button::new(
-                                                    RichText::new(play_glyph)
-                                                        .size(17.0)
-                                                        .color(Color32::WHITE),
+                                            let play = ui
+                                                .add_sized(
+                                                    [38.0, 38.0],
+                                                    Button::new(
+                                                        RichText::new(play_glyph)
+                                                            .size(17.0)
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(theme.accent)
+                                                    .stroke(Stroke::NONE)
+                                                    .rounding(Rounding::same(theme.radius_pill())),
                                                 )
-                                                .fill(theme.accent)
-                                                .stroke(Stroke::NONE)
-                                                .rounding(Rounding::same(theme.radius_pill)),
-                                            );
+                                                .on_hover_text("Воспроизвести / пауза");
                                             if play.clicked() {
                                                 self.toggle_play();
                                             }
 
-                                            let next = ui.add_sized(
-                                                [36.0, 36.0],
-                                                Button::new(
-                                                    RichText::new("⏭")
-                                                        .size(16.0)
-                                                        .color(theme.text),
+                                            let next = ui
+                                                .add_sized(
+                                                    [30.0, 30.0],
+                                                    Button::new(
+                                                        RichText::new("⏭")
+                                                            .size(15.0)
+                                                            .color(theme.text_primary),
+                                                    )
+                                                    .stroke(Stroke::NONE)
+                                                    .rounding(Rounding::same(theme.radius_md())),
                                                 )
-                                                .stroke(Stroke::NONE)
-                                                .rounding(Rounding::same(theme.radius_md)),
-                                            );
+                                                .on_hover_text("Следующий трек");
                                             if next.clicked() {
                                                 self.skip(1);
+                                            }
+
+                                            let shuffle_on = self.player.shuffle;
+                                            let mut shuffle_button = Button::new(
+                                                RichText::new("⇄").size(15.0).color(
+                                                    if shuffle_on {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ),
+                                            )
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(theme.radius_md()));
+                                            if shuffle_on {
+                                                shuffle_button = shuffle_button.fill(theme.accent);
+                                            }
+                                            let shuffle = ui
+                                                .add_sized([30.0, 30.0], shuffle_button)
+                                                .on_hover_text("Перемешать");
+                                            if shuffle.clicked() {
+                                                self.player.shuffle = !shuffle_on;
+                                                self.persist_config();
+                                            }
+
+                                            let repeat_on = self.player.repeat_one;
+                                            let mut repeat_button = Button::new(
+                                                RichText::new("↻").size(16.0).color(
+                                                    if repeat_on {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ),
+                                            )
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(theme.radius_md()));
+                                            if repeat_on {
+                                                repeat_button = repeat_button.fill(theme.accent);
+                                            }
+                                            let repeat = ui
+                                                .add_sized([30.0, 30.0], repeat_button)
+                                                .on_hover_text("Повтор трека");
+                                            if repeat.clicked() {
+                                                self.player.repeat_one = !repeat_on;
+                                                self.persist_config();
                                             }
                                         },
                                     );
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(5.0);
 
                                     let row_w = ui.available_width();
                                     ui.allocate_ui_with_layout(
@@ -1090,7 +1174,7 @@ impl MusicApp {
             .show_separator_line(false)
             .frame(
                 Frame::none()
-                    .fill(theme.bg_sidebar)
+                    .fill(theme.bg_secondary)
                     .inner_margin(Margin::same(16.0)),
             )
             .show(ctx, |ui| {
@@ -1102,7 +1186,7 @@ impl MusicApp {
                         RichText::new("NMB")
                             .size(22.0)
                             .strong()
-                            .color(theme.text),
+                            .color(theme.text_primary),
                     )
                     .selectable(false),
                 );
@@ -1115,16 +1199,17 @@ impl MusicApp {
                     (Tab::Queue, "Очередь"),
                     (Tab::Playlists, "Плейлисты"),
                     (Tab::History, "История"),
+                    (Tab::Settings, "Настройки"),
                 ] {
                     let active = self.player.active_tab == tab;
-                    let text_color = if active { theme.text } else { theme.text_muted };
+                    let text_color = if active { theme.text_primary } else { theme.text_muted };
                     let mut button = Button::new(
                         RichText::new(label).size(14.0).color(text_color),
                     )
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme.radius_sm));
+                    .rounding(Rounding::same(theme.radius_sm()));
                     if active {
-                        button = button.fill(theme.active);
+                        button = button.fill(theme.active());
                     }
 
                     let response = ui.add_sized([ui.available_width(), 38.0], button);
@@ -1143,7 +1228,7 @@ impl MusicApp {
                     )
                     .fill(theme.accent)
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme.radius_sm));
+                    .rounding(Rounding::same(theme.radius_sm()));
                     let response = ui.add_sized([ui.available_width(), 38.0], button);
                     if response.clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -1151,43 +1236,6 @@ impl MusicApp {
                         }
                     }
 
-                    ui.add_space(6.0);
-                    let shuffle_active = self.player.shuffle;
-                    let mut shuffle_button =
-                        Button::new(RichText::new("Перемешать").size(13.0).color(
-                            if shuffle_active { Color32::WHITE } else { theme.text_muted },
-                        ))
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm));
-                    if shuffle_active {
-                        shuffle_button = shuffle_button.fill(theme.accent);
-                    }
-                    if ui
-                        .add_sized([ui.available_width(), 34.0], shuffle_button)
-                        .clicked()
-                    {
-                        self.player.shuffle = !shuffle_active;
-                        self.persist_config();
-                    }
-
-                    ui.add_space(4.0);
-                    let repeat_active = self.player.repeat_one;
-                    let mut repeat_button =
-                        Button::new(RichText::new("Повтор трека").size(13.0).color(
-                            if repeat_active { Color32::WHITE } else { theme.text_muted },
-                        ))
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm));
-                    if repeat_active {
-                        repeat_button = repeat_button.fill(theme.accent);
-                    }
-                    if ui
-                        .add_sized([ui.available_width(), 34.0], repeat_button)
-                        .clicked()
-                    {
-                        self.player.repeat_one = !repeat_active;
-                        self.persist_config();
-                    }
                 });
             });
     }
@@ -1199,7 +1247,7 @@ impl MusicApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
-                    .fill(theme.bg)
+                    .fill(theme.bg_primary)
                     .inner_margin(Margin::same(24.0)),
             )
             .show(ctx, |ui| {
@@ -1211,7 +1259,7 @@ impl MusicApp {
                         RichText::new(tab.title())
                             .size(24.0)
                             .strong()
-                            .color(theme.text),
+                            .color(theme.text_primary),
                     )
                     .selectable(false),
                 );
@@ -1220,8 +1268,8 @@ impl MusicApp {
                 // Небольшой баннер ошибки (аудио или сканирования папки).
                 if let Some(message) = self.error.clone() {
                     let dismissed = Frame::none()
-                        .fill(theme.active)
-                        .rounding(Rounding::same(theme.radius_md))
+                        .fill(theme.active())
+                        .rounding(Rounding::same(theme.radius_md()))
                         .inner_margin(Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1230,13 +1278,13 @@ impl MusicApp {
                                         RichText::new("Ошибка")
                                             .size(12.5)
                                             .strong()
-                                            .color(theme.accent),
+                                            .color(theme.danger),
                                     )
                                     .selectable(false),
                                 );
                                 ui.add(
                                     Label::new(
-                                        RichText::new(message).size(12.5).color(theme.text),
+                                        RichText::new(message).size(12.5).color(theme.text_primary),
                                     )
                                     .selectable(false),
                                 );
@@ -1286,6 +1334,7 @@ impl MusicApp {
                     Tab::Queue => self.queue_tab_ui(ui),
                     Tab::Playlists => self.playlists_tab_ui(ui),
                     Tab::History => self.history_tab_ui(ui),
+                    Tab::Settings => self.settings_tab_ui(ui),
                 }
             });
     }
@@ -1354,7 +1403,7 @@ impl MusicApp {
             let button = Button::new(RichText::new("Найти").size(13.5).color(Color32::WHITE))
                 .fill(theme.accent)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(theme.radius_sm));
+                .rounding(Rounding::same(theme.radius_sm()));
             if ui.add(button).clicked() {
                 search_clicked = true;
             }
@@ -1365,7 +1414,7 @@ impl MusicApp {
                     .color(theme.text_muted),
             )
             .stroke(Stroke::NONE)
-            .rounding(Rounding::same(theme.radius_sm));
+            .rounding(Rounding::same(theme.radius_sm()));
             if ui.add(clear_button).clicked() {
                 clear_cache_clicked = true;
             }
@@ -1435,7 +1484,7 @@ impl MusicApp {
                             RichText::new("Похожее")
                                 .size(16.0)
                                 .strong()
-                                .color(theme.text),
+                                .color(theme.text_primary),
                         )
                         .selectable(false),
                     );
@@ -1492,7 +1541,7 @@ impl MusicApp {
             let button = Button::new(RichText::new("Найти").size(13.5).color(Color32::WHITE))
                 .fill(theme.accent)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(theme.radius_sm));
+                .rounding(Rounding::same(theme.radius_sm()));
             if ui.add(button).clicked() {
                 search_clicked = true;
             }
@@ -1594,6 +1643,145 @@ impl MusicApp {
         }
     }
 
+    fn settings_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let theme_snapshot = self.theme;
+        let mut theme = self.theme;
+        let mut changed = false;
+
+        ui.add(
+            Label::new(
+                RichText::new(format!("Тема: {}", theme.name()))
+                    .size(13.0)
+                    .color(theme.text_muted),
+            )
+            .selectable(false),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            for (name, preset) in Theme::presets() {
+                let selected = preset == theme;
+                let mut button = Button::new(
+                    RichText::new(name)
+                        .size(13.0)
+                        .color(if selected { Color32::WHITE } else { theme.text_primary }),
+                )
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(theme.radius_md()));
+                if selected {
+                    button = button.fill(theme.accent);
+                } else {
+                    button = button.fill(theme.surface);
+                }
+                if ui.add(button).clicked() && theme != preset {
+                    theme = preset;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Цвета")
+                .size(15.0)
+                .strong()
+                .color(theme.text_primary),
+        );
+        ui.add_space(8.0);
+
+        Frame::none()
+            .fill(theme.surface)
+            .rounding(Rounding::same(theme.radius_md()))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                egui::Grid::new("settings_theme_colors")
+                    .num_columns(2)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        if color_edit_row(ui, "Акцент", theme.text_muted, &mut theme.accent) {
+                            let [r, g, b, _] = theme.accent.to_srgba_unmultiplied();
+                            theme.accent_hover = Color32::from_rgb(
+                                r.saturating_add(18),
+                                g.saturating_add(18),
+                                b.saturating_add(18),
+                            );
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        changed |= color_edit_row(ui, "Фон", theme.text_muted, &mut theme.bg_primary);
+                        ui.end_row();
+                        changed |= color_edit_row(ui, "Панели", theme.text_muted, &mut theme.bg_secondary);
+                        ui.end_row();
+                        changed |= color_edit_row(ui, "Поверхности", theme.text_muted, &mut theme.surface);
+                        ui.end_row();
+                        changed |= color_edit_row(ui, "Основной текст", theme.text_muted, &mut theme.text_primary);
+                        ui.end_row();
+                        changed |= color_edit_row(ui, "Второстепенный текст", theme.text_muted, &mut theme.text_muted);
+                        ui.end_row();
+                        changed |= color_edit_row(ui, "Наведение", theme.text_muted, &mut theme.accent_hover);
+                        ui.end_row();
+                        changed |= color_edit_row(ui, "Ошибка", theme.text_muted, &mut theme.danger);
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Скругление")
+                            .size(13.0)
+                            .color(theme.text_muted),
+                    );
+                    let rounding_changed = ui
+                        .add(Slider::new(&mut theme.rounding, 0.0..=24.0).show_value(true))
+                        .changed();
+                    if rounding_changed {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Отступы")
+                            .size(13.0)
+                            .color(theme.text_muted),
+                    );
+                    let spacing_changed = ui
+                        .add(Slider::new(&mut theme.spacing, 0.0..=24.0).show_value(true))
+                        .changed();
+                    if spacing_changed {
+                        changed = true;
+                    }
+                });
+            });
+
+        ui.add_space(12.0);
+        if ui
+            .add(
+                Button::new(
+                    RichText::new("Сбросить к Mellow Dark")
+                        .size(13.0)
+                        .color(theme.text_muted),
+                )
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(theme.radius_md())),
+            )
+            .clicked()
+        {
+            theme = Theme::mellow_dark();
+            changed = true;
+        }
+
+        if changed {
+            theme.sanitize();
+            self.theme = theme;
+            self.theme.apply(ui.ctx());
+            self.persist_config();
+        } else if self.theme != theme_snapshot {
+            self.theme = theme_snapshot;
+        }
+    }
+
     fn playlists_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
         let response = tab_search_input(
@@ -1617,7 +1805,7 @@ impl MusicApp {
             )
             .fill(theme.accent)
             .stroke(Stroke::NONE)
-            .rounding(Rounding::same(theme.radius_sm));
+            .rounding(Rounding::same(theme.radius_sm()));
             if ui.add(button).clicked() {
                 create_clicked = true;
             }
@@ -1675,12 +1863,12 @@ impl MusicApp {
                     let mut button = Button::new(
                         RichText::new(label)
                             .size(13.5)
-                            .color(if active { theme.text } else { theme.text_muted }),
+                            .color(if active { theme.text_primary } else { theme.text_muted }),
                     )
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme.radius_sm));
+                    .rounding(Rounding::same(theme.radius_sm()));
                     if active {
-                        button = button.fill(theme.active);
+                        button = button.fill(theme.active());
                     }
                     if ui
                         .add_sized([ui.available_width(), 32.0], button)
@@ -1702,7 +1890,7 @@ impl MusicApp {
                                 RichText::new(&playlist.name)
                                     .size(16.0)
                                     .strong()
-                                    .color(theme.text),
+                                    .color(theme.text_primary),
                             )
                             .selectable(false),
                         );
@@ -1712,7 +1900,7 @@ impl MusicApp {
                                 .color(theme.text_muted),
                         )
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm));
+                        .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add(remove_playlist).clicked() {
                             delete_playlist = true;
                         }
@@ -1788,7 +1976,7 @@ impl MusicApp {
                     .color(theme.text_muted),
             )
             .stroke(Stroke::NONE)
-            .rounding(Rounding::same(theme.radius_sm));
+            .rounding(Rounding::same(theme.radius_sm()));
             if ui.add(clear_button).clicked() {
                 clear_clicked = true;
             }
@@ -1856,7 +2044,7 @@ impl MusicApp {
                     Label::new(
                         RichText::new(format!("{} — {}", track.title, track.artist))
                             .size(13.0)
-                            .color(theme.text),
+                            .color(theme.text_primary),
                     )
                     .selectable(false),
                 );
@@ -1885,10 +2073,10 @@ impl MusicApp {
                                     playlist.name.clone()
                                 };
                                 let button = Button::new(
-                                    RichText::new(label).size(13.0).color(theme.text),
+                                    RichText::new(label).size(13.0).color(theme.text_primary),
                                 )
                                 .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(theme.radius_sm));
+                                .rounding(Rounding::same(theme.radius_sm()));
                                 if ui.add_sized([230.0, 28.0], button).clicked() {
                                     add_to_id = Some(playlist.id.clone());
                                 }
@@ -1900,7 +2088,7 @@ impl MusicApp {
                     TextEdit::singleline(name_input)
                         .hint_text("Название нового плейлиста…")
                         .desired_width(230.0)
-                        .text_color(theme.text),
+                        .text_color(theme.text_primary),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1911,7 +2099,7 @@ impl MusicApp {
                     )
                     .fill(theme.accent)
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme.radius_sm));
+                    .rounding(Rounding::same(theme.radius_sm()));
                     if ui.add(create_button).clicked() {
                         create_new = true;
                     }
@@ -1921,7 +2109,7 @@ impl MusicApp {
                             .color(theme.text_muted),
                     )
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme.radius_sm));
+                    .rounding(Rounding::same(theme.radius_sm()));
                     if ui.add(cancel_button).clicked() {
                         close = true;
                     }
@@ -1968,6 +2156,22 @@ impl MusicApp {
     }
 }
 
+fn color_edit_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    label_color: Color32,
+    color: &mut Color32,
+) -> bool {
+    ui.label(RichText::new(label).size(13.0).color(label_color));
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    let mut rgb = [r, g, b];
+    let changed = ui.color_edit_button_srgb(&mut rgb).changed();
+    if changed {
+        *color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    }
+    changed
+}
+
 fn tab_search_input(
     ui: &mut egui::Ui,
     theme: Theme,
@@ -1978,7 +2182,7 @@ fn tab_search_input(
 ) -> egui::Response {
     let response = Frame::none()
         .fill(theme.surface)
-        .rounding(Rounding::same(theme.radius_md))
+        .rounding(Rounding::same(theme.radius_md()))
         .inner_margin(Margin::symmetric(14.0, 9.0))
         .show(ui, |ui| {
             ui.add(
@@ -1987,7 +2191,7 @@ fn tab_search_input(
                     .frame(false)
                     .margin(Margin::ZERO)
                     .desired_width(f32::INFINITY)
-                    .text_color(theme.text),
+                    .text_color(theme.text_primary),
             )
         })
         .inner;
@@ -2042,7 +2246,7 @@ fn render_track_rows(
             theme.text_muted
         };
         let row_fill = if selected {
-            theme.active
+            theme.active()
         } else {
             Color32::TRANSPARENT
         };
@@ -2051,7 +2255,7 @@ fn render_track_rows(
         let mut add_clicked = false;
         Frame::none()
             .fill(row_fill)
-            .rounding(Rounding::same(theme.radius_md))
+            .rounding(Rounding::same(theme.radius_md()))
             .inner_margin(Margin::symmetric(14.0, 8.0))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
@@ -2081,7 +2285,7 @@ fn render_track_rows(
                                         Label::new(
                                             RichText::new(&track.title)
                                                 .size(15.0)
-                                                .color(theme.text),
+                                                .color(theme.text_primary),
                                         )
                                         .selectable(false)
                                         .truncate(),
@@ -2121,7 +2325,7 @@ fn render_track_rows(
                                     .color(theme.text_muted),
                             )
                             .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(theme.radius_sm));
+                            .rounding(Rounding::same(theme.radius_sm()));
                             if ui.add_sized([98.0, 28.0], add_button).clicked() {
                                 add_clicked = true;
                             }
@@ -2166,14 +2370,14 @@ fn render_soundcloud_rows(
             theme.text_muted
         };
         let row_fill = if selected {
-            theme.active
+            theme.active()
         } else {
             Color32::TRANSPARENT
         };
 
         Frame::none()
             .fill(row_fill)
-            .rounding(Rounding::same(theme.radius_md))
+            .rounding(Rounding::same(theme.radius_md()))
             .inner_margin(Margin::symmetric(14.0, 8.0))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
@@ -2202,7 +2406,7 @@ fn render_soundcloud_rows(
                                     Label::new(
                                         RichText::new(&track.title)
                                             .size(15.0)
-                                            .color(theme.text),
+                                            .color(theme.text_primary),
                                     )
                                     .selectable(false)
                                     .truncate(),
@@ -2233,7 +2437,7 @@ fn render_soundcloud_rows(
                             Button::new(RichText::new("Играть").size(12.5).color(Color32::WHITE))
                                 .fill(theme.accent)
                                 .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(theme.radius_sm));
+                                .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([68.0, 28.0], play_button).clicked() {
                             actions.play = Some(index);
                         }
@@ -2241,10 +2445,10 @@ fn render_soundcloud_rows(
                         let queue_button = Button::new(
                             RichText::new("В очередь")
                                 .size(12.5)
-                                .color(theme.text),
+                                .color(theme.text_primary),
                         )
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm));
+                        .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([86.0, 28.0], queue_button).clicked() {
                             actions.queue = Some(index);
                         }
@@ -2255,7 +2459,7 @@ fn render_soundcloud_rows(
                                 .color(theme.text_muted),
                         )
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm));
+                        .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([98.0, 28.0], add_button).clicked() {
                             actions.add_to_playlist = Some(index);
                         }
@@ -2293,14 +2497,14 @@ fn render_playlist_rows(
             theme.text_muted
         };
         let row_fill = if selected {
-            theme.active
+            theme.active()
         } else {
             Color32::TRANSPARENT
         };
 
         Frame::none()
             .fill(row_fill)
-            .rounding(Rounding::same(theme.radius_md))
+            .rounding(Rounding::same(theme.radius_md()))
             .inner_margin(Margin::symmetric(14.0, 8.0))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
@@ -2329,7 +2533,7 @@ fn render_playlist_rows(
                                     Label::new(
                                         RichText::new(&track.title)
                                             .size(15.0)
-                                            .color(theme.text),
+                                            .color(theme.text_primary),
                                     )
                                     .selectable(false)
                                     .truncate(),
@@ -2360,7 +2564,7 @@ fn render_playlist_rows(
                             Button::new(RichText::new("Играть").size(12.5).color(Color32::WHITE))
                                 .fill(theme.accent)
                                 .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(theme.radius_sm));
+                                .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([68.0, 28.0], play_button).clicked() {
                             actions.play = Some(index);
                         }
@@ -2371,7 +2575,7 @@ fn render_playlist_rows(
                                 .color(theme.text_muted),
                         )
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm));
+                        .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([72.0, 28.0], remove_button).clicked() {
                             actions.remove = Some(index);
                         }
@@ -2426,6 +2630,9 @@ impl eframe::App for MusicApp {
         self.drain_yt_events();
         self.drain_yt_cache();
         self.drain_sc_events();
+        let current = self.current_track().cloned();
+        self.ensure_cover_loading(current.as_ref());
+        self.drain_cover_events(ctx);
 
         // Порядок важен: нижняя панель занимает всю ширину окна,
         // затем боковая панель и центральная область делят оставшееся место.
@@ -2442,6 +2649,7 @@ impl eframe::App for MusicApp {
             || self.is_caching
             || self.sc_searching
             || self.is_sc_caching
+            || self.is_loading_cover
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -2473,6 +2681,41 @@ fn scan_folders(folders: &[PathBuf]) -> Vec<Track> {
     tracks
 }
 
+/// Уникальный ключ трека для отслеживания запрошенной обложки.
+fn track_cover_key(track: &Track) -> String {
+    match &track.source {
+        TrackSource::Local(path) => format!("local:{}", path.display()),
+        TrackSource::YouTube(id) => format!(
+            "yt:{id}:{}",
+            track.cover_url.as_deref().unwrap_or_default()
+        ),
+        TrackSource::SoundCloud { id, .. } => format!(
+            "sc:{id}:{}",
+            track.cover_url.as_deref().unwrap_or_default()
+        ),
+    }
+}
+
+/// Декодирует байты изображения в текстуру egui (вызывается в UI-потоке).
+fn cover_texture_from_bytes(
+    ctx: &egui::Context,
+    bytes: &[u8],
+    request_id: u64,
+) -> Option<TextureHandle> {
+    let image = image::load_from_memory(bytes).ok()?;
+    let rgba = image.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(
+        format!("cover_{request_id}"),
+        color_image,
+        TextureOptions::LINEAR,
+    ))
+}
+
 /// Читает метаданные локального аудиофайла через lofty.
 fn read_track(path: &Path) -> Track {
     let mut title = path
@@ -2481,7 +2724,6 @@ fn read_track(path: &Path) -> Track {
         .unwrap_or_else(|| path.display().to_string());
     let mut artist = "Неизвестный исполнитель".to_owned();
     let mut duration_secs = 0_u32;
-    let mut cover_art = None;
 
     if let Ok(tagged_file) = lofty::read_from_path(path) {
         duration_secs = tagged_file
@@ -2504,12 +2746,6 @@ fn read_track(path: &Path) -> Track {
                     artist = value.to_owned();
                 }
             }
-            if let Some(picture) = tag.pictures().first() {
-                let data = picture.data();
-                if !data.is_empty() {
-                    cover_art = Some(Arc::from(data));
-                }
-            }
         }
     }
 
@@ -2518,7 +2754,8 @@ fn read_track(path: &Path) -> Track {
         artist,
         duration_secs,
         source: TrackSource::Local(path.to_path_buf()),
-        cover_art,
+        cover_art: None,
+        cover_url: None,
     }
 }
 

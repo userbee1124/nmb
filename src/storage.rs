@@ -89,6 +89,7 @@ fn load_config_from(dir: &Path) -> AppConfig {
     config.cookies_file = config
         .cookies_file
         .filter(|path| !path.as_os_str().is_empty());
+    config.theme.sanitize();
     config
 }
 
@@ -184,6 +185,7 @@ mod tests {
             duration_secs: 123,
             source,
             cover_art: Some(Arc::from(&b"cover"[..])),
+            cover_url: Some("https://example.com/cover.jpg".to_owned()),
         }
     }
 
@@ -198,6 +200,7 @@ mod tests {
             cookies_browser: Some("firefox".to_owned()),
             cookies_file: Some(PathBuf::from("/tmp/cookies.txt")),
             max_cache_mb: 128,
+            theme: crate::theme::Theme::midnight(),
         };
         save_config_to(&dir, &config).unwrap();
         let loaded = load_config_from(&dir);
@@ -208,12 +211,14 @@ mod tests {
         assert_eq!(loaded.cookies_browser.as_deref(), Some("firefox"));
         assert_eq!(loaded.cookies_file, config.cookies_file);
         assert_eq!(loaded.max_cache_mb, 128);
+        assert_eq!(loaded.theme, config.theme);
 
         std::fs::write(config_path_in(&dir), b"{broken json").unwrap();
         let fallback = load_config_from(&dir);
         assert!((fallback.volume - 0.7).abs() < f32::EPSILON);
         assert!(fallback.local_folders.is_empty());
         assert_eq!(fallback.max_cache_mb, crate::config::DEFAULT_YOUTUBE_CACHE_MAX_MB);
+        assert_eq!(fallback.theme, crate::theme::Theme::mellow_dark());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -244,6 +249,10 @@ mod tests {
         assert_eq!(loaded[0].tracks[0].source, playlists[0].tracks[0].source);
         assert_eq!(loaded[0].tracks[1].source, playlists[0].tracks[1].source);
         assert_eq!(loaded[0].tracks[2].source, playlists[0].tracks[2].source);
+        assert_eq!(
+            loaded[0].tracks[0].cover_url.as_deref(),
+            Some("https://example.com/cover.jpg")
+        );
         assert!(loaded[0].tracks[0].cover_art.is_none());
 
         std::fs::write(playlists_path_in(&dir), b"not json").unwrap();

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::theme::Theme;
+
 /// Лимит кэша YouTube по умолчанию (в мегабайтах).
 pub const DEFAULT_YOUTUBE_CACHE_MAX_MB: u64 = 512;
 
@@ -33,6 +35,8 @@ pub struct AppConfig {
     pub cookies_file: Option<PathBuf>,
     #[serde(default = "default_max_cache_mb")]
     pub max_cache_mb: u64,
+    #[serde(default)]
+    pub theme: Theme,
 }
 
 impl Default for AppConfig {
@@ -45,6 +49,7 @@ impl Default for AppConfig {
             cookies_browser: None,
             cookies_file: None,
             max_cache_mb: default_max_cache_mb(),
+            theme: Theme::default(),
         }
     }
 }
