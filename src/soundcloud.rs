@@ -88,12 +88,9 @@ fn extract_thumbnail(value: &serde_json::Value) -> Option<String> {
             return Some(url.to_owned());
         }
     }
-    let thumbnails = value.get("thumbnails")?.as_array()?;
-    let first = thumbnails.first()?;
-    first
-        .get("url")
+    let last = value.get("thumbnails")?.as_array()?.last()?;
+    last.get("url")
         .and_then(serde_json::Value::as_str)
-        .or_else(|| first.as_str())
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_owned)

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Language;
 use crate::theme::Theme;
 
 /// Лимит кэша YouTube по умолчанию (в мегабайтах).
@@ -37,6 +38,8 @@ pub struct AppConfig {
     pub max_cache_mb: u64,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default)]
+    pub language: Language,
 }
 
 impl Default for AppConfig {
@@ -50,32 +53,28 @@ impl Default for AppConfig {
             cookies_file: None,
             max_cache_mb: default_max_cache_mb(),
             theme: Theme::default(),
+            language: Language::default(),
         }
     }
 }
 
 impl AppConfig {
+    /// Общий базовый каталог кэша (внутри — `soundcloud/`, `youtube/`, `covers/`).
+    pub fn cache_dir(&self) -> PathBuf {
+        crate::cache::default_cache_dir()
+    }
+
     /// Каталог для скачанных аудиопотоков YouTube.
     pub fn youtube_cache_dir(&self) -> PathBuf {
         std::env::var_os("NMB_YOUTUBE_CACHE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| default_cache_base_dir().join("youtube"))
+            .unwrap_or_else(|| self.cache_dir().join("youtube"))
     }
 
     /// Базовый каталог кэша SoundCloud (внутри создаётся подпапка `soundcloud`).
     pub fn soundcloud_cache_root(&self) -> PathBuf {
         std::env::var_os("NMB_SOUNDCLOUD_CACHE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(default_cache_base_dir)
+            .unwrap_or_else(|| self.cache_dir())
     }
-}
-
-fn default_cache_base_dir() -> PathBuf {
-    if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME") {
-        return PathBuf::from(cache_home).join("nmb");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".cache/nmb");
-    }
-    std::env::temp_dir().join("nmb")
 }

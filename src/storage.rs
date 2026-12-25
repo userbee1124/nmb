@@ -201,6 +201,7 @@ mod tests {
             cookies_file: Some(PathBuf::from("/tmp/cookies.txt")),
             max_cache_mb: 128,
             theme: crate::theme::Theme::midnight(),
+            language: crate::i18n::Language::Ru,
         };
         save_config_to(&dir, &config).unwrap();
         let loaded = load_config_from(&dir);
@@ -212,6 +213,7 @@ mod tests {
         assert_eq!(loaded.cookies_file, config.cookies_file);
         assert_eq!(loaded.max_cache_mb, 128);
         assert_eq!(loaded.theme, config.theme);
+        assert_eq!(loaded.language, crate::i18n::Language::Ru);
 
         std::fs::write(config_path_in(&dir), b"{broken json").unwrap();
         let fallback = load_config_from(&dir);
@@ -219,6 +221,7 @@ mod tests {
         assert!(fallback.local_folders.is_empty());
         assert_eq!(fallback.max_cache_mb, crate::config::DEFAULT_YOUTUBE_CACHE_MAX_MB);
         assert_eq!(fallback.theme, crate::theme::Theme::mellow_dark());
+        assert_eq!(fallback.language, crate::i18n::Language::En);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

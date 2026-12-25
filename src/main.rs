@@ -1,7 +1,9 @@
 mod app;
 mod audio;
+mod cache;
 mod config;
 mod covers;
+mod i18n;
 mod models;
 mod soundcloud;
 mod storage;
@@ -16,7 +18,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([780.0, 540.0])
-            .with_title("NMB — Музыкальный плеер"),
+            .with_title("NMB Music Player"),
         ..Default::default()
     };
     eframe::run_native(

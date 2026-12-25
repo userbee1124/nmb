@@ -11,8 +11,10 @@ use lofty::prelude::*;
 use walkdir::WalkDir;
 
 use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent};
+use crate::cache;
 use crate::config::AppConfig;
 use crate::covers;
+use crate::i18n::{self, Language};
 use crate::models::{format_time, PlayerState, Tab, Track, TrackSource};
 use crate::soundcloud;
 use crate::storage::{self, Playlist};
@@ -38,6 +40,7 @@ struct RowActions {
     queue: Option<usize>,
     add_to_playlist: Option<usize>,
     remove: Option<usize>,
+    remove_from_cache: Option<usize>,
 }
 
 /// Приложение плеера: хранит тему, состояние плеера и строку поиска.
@@ -49,6 +52,8 @@ pub struct MusicApp {
     search_query: String,
     /// Поисковый запрос вкладки «Очередь».
     queue_query: String,
+    /// Статус операций с очередью (например, удаление трека из кэша).
+    queue_status: Option<String>,
     /// Локальные треки библиотеки — отображаются только на вкладке «Библиотека».
     local_tracks: Vec<Track>,
     /// Очередь воспроизведения — отображается только на вкладке «Очередь».
@@ -61,14 +66,16 @@ pub struct MusicApp {
     error: Option<String>,
     /// Есть ли активный поток в аудио-движке для текущего трека.
     started: bool,
+    /// Путь к файлу, который сейчас воспроизводит аудио-движок (для защиты от удаления).
+    current_audio_path: Option<PathBuf>,
     /// Текущая обложка для нижней панели плеера.
     current_cover: Option<TextureHandle>,
     /// Ключ трека/URL, для которого запрошена текущая обложка.
     cover_track_key: Option<String>,
     cover_request_id: u64,
     is_loading_cover: bool,
-    cover_tx: Sender<(u64, Option<Vec<u8>>)>,
-    cover_rx: Receiver<(u64, Option<Vec<u8>>)>,
+    cover_tx: Sender<(u64, Option<ColorImage>)>,
+    cover_rx: Receiver<(u64, Option<ColorImage>)>,
     /// Пользователь в данный момент перетаскивает ползунок прогресса.
     seeking: bool,
     /// Предыдущий запуск завершился ошибкой — не автопереключаем трек.
@@ -88,6 +95,12 @@ pub struct MusicApp {
     playlist_add_track: Option<Track>,
     playlist_status: Option<String>,
     history: Vec<Track>,
+
+    // --- Единый кэш: закэшированные размеры и статус операций ---
+    cache_sc_bytes: u64,
+    cache_yt_bytes: u64,
+    cache_covers_bytes: u64,
+    cache_action_status: Option<String>,
 
     // --- Кэш YouTube ---
     is_caching: bool,
@@ -168,17 +181,22 @@ impl MusicApp {
         let (cover_tx, cover_rx) = mpsc::channel();
 
         let folders = config.local_folders.clone();
+        let scan_language = config.language;
         let is_scanning_local = !folders.is_empty();
         if is_scanning_local {
             let tx = local_scan_tx.clone();
             std::thread::spawn(move || {
-                let tracks = scan_folders(&folders);
+                let tracks = scan_folders(&folders, scan_language);
                 let _ = tx.send(tracks);
             });
         }
 
         let cookies_browser = config.cookies_browser.clone();
         let cookies_file = config.cookies_file.clone();
+        let cache_base = config.cache_dir();
+        let cache_sc_bytes = cache::dir_size_bytes(&cache::soundcloud_dir(&cache_base));
+        let cache_yt_bytes = cache::dir_size_bytes(&cache::youtube_dir(&cache_base));
+        let cache_covers_bytes = cache::dir_size_bytes(&cache::covers_dir(&cache_base));
 
         Self {
             theme,
@@ -186,11 +204,13 @@ impl MusicApp {
             player,
             search_query: String::new(),
             queue_query: String::new(),
+            queue_status: None,
             local_tracks: Vec::new(),
             queue: Vec::new(),
             active_input_tab: None,
             error: None,
             started: false,
+            current_audio_path: None,
             current_cover: None,
             cover_track_key: None,
             cover_request_id: 0,
@@ -209,6 +229,10 @@ impl MusicApp {
             playlist_add_track: None,
             playlist_status: None,
             history,
+            cache_sc_bytes,
+            cache_yt_bytes,
+            cache_covers_bytes,
+            cache_action_status: None,
             is_caching: false,
             cache_status: None,
             cache_request_id: 0,
@@ -295,22 +319,27 @@ impl MusicApp {
 
         let request_id = self.cover_request_id;
         let tx = self.cover_tx.clone();
+        let cache_dir = self.config.cache_dir();
         self.is_loading_cover = true;
         std::thread::spawn(move || {
-            let bytes = covers::load_cover_bytes(&track);
-            let _ = tx.send((request_id, bytes));
+            let image = covers::load_cover_image(&cache_dir, &track);
+            let _ = tx.send((request_id, image));
         });
     }
 
     fn drain_cover_events(&mut self, ctx: &egui::Context) {
-        while let Ok((request_id, bytes)) = self.cover_rx.try_recv() {
+        while let Ok((request_id, image)) = self.cover_rx.try_recv() {
             if request_id != self.cover_request_id {
                 continue;
             }
             self.is_loading_cover = false;
-            self.current_cover = bytes
-                .as_deref()
-                .and_then(|bytes| cover_texture_from_bytes(ctx, bytes, request_id));
+            self.current_cover = image.map(|image| {
+                ctx.load_texture(
+                    format!("cover_{request_id}"),
+                    image,
+                    TextureOptions::LINEAR,
+                )
+            });
         }
     }
 
@@ -319,16 +348,106 @@ impl MusicApp {
         self.player.position_secs = 0.0;
         self.had_audio_error = false;
         let current = self.current_track().cloned();
+        let audio_path = path.clone();
         if self.audio.send(AudioCommand::Play(path)) {
+            self.current_audio_path = Some(audio_path);
             self.player.is_playing = true;
             self.started = true;
             if let Some(track) = current {
                 self.record_history(track);
             }
         } else {
+            self.current_audio_path = None;
             self.player.is_playing = false;
             self.started = false;
-            self.error = Some("Аудио-поток завершён".to_owned());
+            self.error = Some(
+                i18n::tr(self.config.language)
+                    .error_audio_stream_ended
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Меняет язык интерфейса, сбрасывает временные статусы и сразу сохраняет конфиг.
+    fn set_language(&mut self, language: Language) {
+        if self.config.language == language {
+            return;
+        }
+        self.config.language = language;
+        self.error = None;
+        self.yt_status = None;
+        self.sc_status = None;
+        self.queue_status = None;
+        self.playlist_status = None;
+        self.cache_action_status = None;
+        self.cache_status = None;
+        self.sc_cache_status = None;
+        self.persist_config();
+    }
+
+    /// Пересчитывает закэшированные размеры подпапок единого кэша.
+    fn refresh_cache_stats(&mut self) {
+        let base = self.config.cache_dir();
+        self.cache_sc_bytes = cache::dir_size_bytes(&cache::soundcloud_dir(&base));
+        self.cache_yt_bytes = cache::dir_size_bytes(&cache::youtube_dir(&base));
+        self.cache_covers_bytes = cache::dir_size_bytes(&cache::covers_dir(&base));
+    }
+
+    /// Удаляет конкретный сетевой трек из кэша и возвращает статус для UI.
+    fn remove_cached_track(&mut self, track: &Track) -> String {
+        let t = i18n::tr(self.config.language);
+        let base = self.config.cache_dir();
+        let playing = self.current_audio_path.as_deref();
+        if let Some(playing) = playing {
+            if let Some(path) = cache::track_cache_path(&base, track) {
+                if paths_same(&path, playing) {
+                    return t.status_stop_track_first.to_owned();
+                }
+            }
+        }
+        match cache::remove_track_from_cache(&base, track, playing) {
+            Ok(true) => {
+                self.refresh_cache_stats();
+                t.status_track_removed_from_cache.to_owned()
+            }
+            Ok(false) => {
+                self.refresh_cache_stats();
+                t.status_track_not_cached.to_owned()
+            }
+            Err(err) => {
+                self.refresh_cache_stats();
+                if self.current_audio_path.as_deref().is_some_and(|playing| {
+                    cache::track_cache_path(&base, track)
+                        .is_some_and(|path| paths_same(&path, playing))
+                }) {
+                    t.status_stop_track_first.to_owned()
+                } else {
+                    err
+                }
+            }
+        }
+    }
+
+    /// Полностью очищает общий кэш, кроме текущего воспроизводимого файла.
+    fn clear_all_cache_action(&mut self) {
+        let t = i18n::tr(self.config.language);
+        let base = self.config.cache_dir();
+        let exclude = self.current_audio_path.as_deref();
+        match cache::clear_all_cache(&base, exclude) {
+            Ok((files, bytes)) => {
+                self.refresh_cache_stats();
+                self.cache_action_status = Some(
+                    t.status_cache_cleared
+                        .replace("{files}", &files.to_string())
+                        .replace("{size}", &format_mb(bytes, t.mb_unit)),
+                );
+            }
+            Err(err) => {
+                self.refresh_cache_stats();
+                self.cache_action_status = Some(
+                    t.status_cache_clear_failed.replace("{error}", &err),
+                );
+            }
         }
     }
 
@@ -439,8 +558,9 @@ impl MusicApp {
                 self.player.is_playing = false;
                 self.started = false;
                 self.is_caching = true;
-                self.cache_status = Some("Скачиваю / кэширую...".to_owned());
-                self.yt_status = Some("Скачиваю / кэширую...".to_owned());
+                let t = i18n::tr(self.config.language);
+                self.cache_status = Some(t.status_caching.to_owned());
+                self.yt_status = Some(t.status_caching.to_owned());
 
                 let cookies = self.yt_cookies();
                 let cache_dir = self.config.youtube_cache_dir();
@@ -458,8 +578,9 @@ impl MusicApp {
                 self.player.is_playing = false;
                 self.started = false;
                 self.is_sc_caching = true;
-                self.sc_cache_status = Some("Скачиваю / кэширую...".to_owned());
-                self.sc_status = Some("Скачиваю / кэширую...".to_owned());
+                let t = i18n::tr(self.config.language);
+                self.sc_cache_status = Some(t.status_caching.to_owned());
+                self.sc_status = Some(t.status_caching.to_owned());
 
                 let cache_root = self.config.soundcloud_cache_root();
                 let tx = self.sc_cache_tx.clone();
@@ -474,6 +595,7 @@ impl MusicApp {
     fn stop_audio(&mut self) {
         let _ = self.audio.send(AudioCommand::Stop);
         self.started = false;
+        self.current_audio_path = None;
         self.player.is_playing = false;
         self.cache_request_id = self.cache_request_id.wrapping_add(1);
         self.is_caching = false;
@@ -537,9 +659,10 @@ impl MusicApp {
     }
 
     fn start_yt_search(&mut self) {
+        let t = i18n::tr(self.config.language);
         let query = self.yt_input.trim().to_owned();
         if query.is_empty() {
-            self.yt_status = Some("Пустой поисковый запрос".to_owned());
+            self.yt_status = Some(t.status_empty_query.to_owned());
             return;
         }
         if self.is_searching {
@@ -547,13 +670,11 @@ impl MusicApp {
         }
         self.yt_dlp_available = youtube::is_yt_dlp_available();
         if !self.yt_dlp_available {
-            self.yt_status = Some(
-                "yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned(),
-            );
+            self.yt_status = Some(t.status_ytdlp_missing.to_owned());
             return;
         }
         self.is_searching = true;
-        self.yt_status = Some("Ищу...".to_owned());
+        self.yt_status = Some(t.status_searching.to_owned());
         let cookies = self.yt_cookies();
         let tx = self.yt_search_tx.clone();
         std::thread::spawn(move || {
@@ -581,7 +702,11 @@ impl MusicApp {
                 Ok(tracks) => {
                     let count = tracks.len();
                     self.yt_results = tracks;
-                    self.yt_status = Some(format!("Найдено {count}"));
+                    self.yt_status = Some(
+                        i18n::tr(self.config.language)
+                            .status_found
+                            .replace("{count}", &count.to_string()),
+                    );
                 }
                 Err(message) => {
                     self.yt_status = Some(message);
@@ -608,10 +733,12 @@ impl MusicApp {
             }
             self.is_caching = false;
             self.cache_status = None;
+            self.refresh_cache_stats();
             match result {
                 Ok(path) => {
                     if self.player.current_track == Some(index) {
-                        self.yt_status = Some("Готово".to_owned());
+                        self.yt_status =
+                            Some(i18n::tr(self.config.language).status_done.to_owned());
                         self.play_local_file(path);
                     }
                 }
@@ -626,22 +753,21 @@ impl MusicApp {
     }
 
     fn start_sc_search(&mut self) {
+        let t = i18n::tr(self.config.language);
         let query = self.sc_input.trim().to_owned();
         if query.is_empty() {
-            self.sc_status = Some("Пустой поисковый запрос".to_owned());
+            self.sc_status = Some(t.status_empty_query.to_owned());
             return;
         }
         if self.sc_searching {
             return;
         }
         if !youtube::is_yt_dlp_available() {
-            self.sc_status = Some(
-                "yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned(),
-            );
+            self.sc_status = Some(t.status_ytdlp_missing.to_owned());
             return;
         }
         self.sc_searching = true;
-        self.sc_status = Some("Ищу...".to_owned());
+        self.sc_status = Some(t.status_searching.to_owned());
         let tx = self.sc_search_tx.clone();
         std::thread::spawn(move || {
             let result = soundcloud::search_tracks(query, 20);
@@ -656,7 +782,11 @@ impl MusicApp {
                 Ok(tracks) => {
                     let count = tracks.len();
                     self.sc_results = tracks;
-                    self.sc_status = Some(format!("Найдено {count}"));
+                    self.sc_status = Some(
+                        i18n::tr(self.config.language)
+                            .status_found
+                            .replace("{count}", &count.to_string()),
+                    );
                 }
                 Err(message) => {
                     self.sc_status = Some(message);
@@ -670,10 +800,12 @@ impl MusicApp {
             }
             self.is_sc_caching = false;
             self.sc_cache_status = None;
+            self.refresh_cache_stats();
             match result {
                 Ok(path) => {
                     if self.player.current_track == Some(index) {
-                        self.sc_status = Some("Готово".to_owned());
+                        self.sc_status =
+                            Some(i18n::tr(self.config.language).status_done.to_owned());
                         self.play_local_file(path);
                     }
                 }
@@ -777,6 +909,7 @@ impl MusicApp {
                 AudioEvent::Finished => {
                     self.player.is_playing = false;
                     self.started = false;
+                    self.current_audio_path = None;
                     if self.had_audio_error {
                         self.had_audio_error = false;
                     } else {
@@ -828,16 +961,17 @@ impl MusicApp {
             }) {
                 continue;
             }
-            found.push(read_track(path));
+            found.push(read_track(path, self.config.language));
         }
 
         let added = found.len();
         self.local_tracks.extend(found);
         if added == 0 {
-            self.error = Some(format!(
-                "В папке {} не найдено новых аудиофайлов",
-                folder.display()
-            ));
+            self.error = Some(
+                i18n::tr(self.config.language)
+                    .error_no_new_audio
+                    .replace("{folder}", &folder.display().to_string()),
+            );
         } else {
             self.error = None;
         }
@@ -846,6 +980,7 @@ impl MusicApp {
     /// Нижняя панель плеера: обложка, управление и громкость.
     fn bottom_player(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
+        let t = i18n::tr(self.config.language);
         let current = self.current_track().cloned();
         let cover_texture = self.current_cover.clone();
         let duration_secs = current
@@ -854,7 +989,7 @@ impl MusicApp {
             .unwrap_or(0);
         let (title, artist) = match current.as_ref() {
             Some(track) => (track.title.as_str(), track.artist.as_str()),
-            None => ("Ничего не играет", "Выберите трек из списка"),
+            None => (t.now_playing_none, t.select_track_hint),
         };
 
         egui::TopBottomPanel::bottom("bottom_player")
@@ -882,7 +1017,7 @@ impl MusicApp {
                                 egui::vec2(info_col_w, col_h),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    let cover_size = egui::vec2(60.0, 60.0);
+                                    let cover_size = egui::vec2(56.0, 56.0);
                                     if let Some(texture) = &cover_texture {
                                         ui.add(
                                             egui::Image::new(
@@ -901,7 +1036,7 @@ impl MusicApp {
                                             .rounding(Rounding::same(theme.radius_md()))
                                             .show(ui, |ui| {
                                                 ui.add_sized(
-                                                    [60.0, 60.0],
+                                                    [56.0, 56.0],
                                                     Label::new(
                                                         RichText::new("♪")
                                                             .size(24.0)
@@ -970,7 +1105,7 @@ impl MusicApp {
                                                     .stroke(Stroke::NONE)
                                                     .rounding(Rounding::same(theme.radius_md())),
                                                 )
-                                                .on_hover_text("Предыдущий трек");
+                                                .on_hover_text(t.prev);
                                             if prev.clicked() {
                                                 self.skip(-1);
                                             }
@@ -989,7 +1124,7 @@ impl MusicApp {
                                                     .stroke(Stroke::NONE)
                                                     .rounding(Rounding::same(theme.radius_pill())),
                                                 )
-                                                .on_hover_text("Воспроизвести / пауза");
+                                                .on_hover_text(t.play_pause_tooltip);
                                             if play.clicked() {
                                                 self.toggle_play();
                                             }
@@ -1005,7 +1140,7 @@ impl MusicApp {
                                                     .stroke(Stroke::NONE)
                                                     .rounding(Rounding::same(theme.radius_md())),
                                                 )
-                                                .on_hover_text("Следующий трек");
+                                                .on_hover_text(t.next);
                                             if next.clicked() {
                                                 self.skip(1);
                                             }
@@ -1027,7 +1162,7 @@ impl MusicApp {
                                             }
                                             let shuffle = ui
                                                 .add_sized([30.0, 30.0], shuffle_button)
-                                                .on_hover_text("Перемешать");
+                                                .on_hover_text(t.shuffle);
                                             if shuffle.clicked() {
                                                 self.player.shuffle = !shuffle_on;
                                                 self.persist_config();
@@ -1050,7 +1185,7 @@ impl MusicApp {
                                             }
                                             let repeat = ui
                                                 .add_sized([30.0, 30.0], repeat_button)
-                                                .on_hover_text("Повтор трека");
+                                                .on_hover_text(t.repeat_one);
                                             if repeat.clicked() {
                                                 self.player.repeat_one = !repeat_on;
                                                 self.persist_config();
@@ -1167,6 +1302,8 @@ impl MusicApp {
     /// Левая боковая панель: логотип, вкладки и кнопка добавления папки.
     fn sidebar(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
 
         egui::SidePanel::left("sidebar")
             .exact_width(200.0)
@@ -1192,15 +1329,16 @@ impl MusicApp {
                 );
                 ui.add_space(24.0);
 
-                for (tab, label) in [
-                    (Tab::Library, "Библиотека"),
-                    (Tab::YouTube, "YouTube"),
-                    (Tab::SoundCloud, "SoundCloud"),
-                    (Tab::Queue, "Очередь"),
-                    (Tab::Playlists, "Плейлисты"),
-                    (Tab::History, "История"),
-                    (Tab::Settings, "Настройки"),
+                for tab in [
+                    Tab::Library,
+                    Tab::YouTube,
+                    Tab::SoundCloud,
+                    Tab::Queue,
+                    Tab::Playlists,
+                    Tab::History,
+                    Tab::Settings,
                 ] {
+                    let label = tab.title_for(language);
                     let active = self.player.active_tab == tab;
                     let text_color = if active { theme.text_primary } else { theme.text_muted };
                     let mut button = Button::new(
@@ -1222,7 +1360,7 @@ impl MusicApp {
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                     let button = Button::new(
-                        RichText::new("+  Добавить папку")
+                        RichText::new(t.add_folder_button)
                             .size(13.5)
                             .color(Color32::WHITE),
                     )
@@ -1243,6 +1381,8 @@ impl MusicApp {
     /// Центральная область: заголовок вкладки, поиск и список треков.
     fn central(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
 
         egui::CentralPanel::default()
             .frame(
@@ -1256,7 +1396,7 @@ impl MusicApp {
 
                 ui.add(
                     Label::new(
-                        RichText::new(tab.title())
+                        RichText::new(tab.title_for(language))
                             .size(24.0)
                             .strong()
                             .color(theme.text_primary),
@@ -1275,7 +1415,7 @@ impl MusicApp {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     Label::new(
-                                        RichText::new("Ошибка")
+                                        RichText::new(t.error)
                                             .size(12.5)
                                             .strong()
                                             .color(theme.danger),
@@ -1341,11 +1481,13 @@ impl MusicApp {
 
     fn library_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
         tab_search_input(
             ui,
             theme,
             &mut self.search_query,
-            Tab::Library.search_hint(),
+            Tab::Library.search_hint_for(language),
             &mut self.active_input_tab,
             Tab::Library,
         );
@@ -1353,14 +1495,15 @@ impl MusicApp {
 
         if self.local_tracks.is_empty() {
             if self.is_scanning_local {
-                empty_state(ui, "Сканирую сохранённые папки…");
+                empty_state(ui, t.scanning_folders);
             } else {
-                empty_state(ui, "Папка не выбрана — нажмите \"Добавить папку\"");
+                empty_state(ui, t.no_folder_selected);
             }
             return;
         }
 
         let current_source = self.current_track().map(|track| track.source.clone());
+        let cache_dir = self.config.cache_dir();
         let mut actions = RowActions::default();
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1369,6 +1512,8 @@ impl MusicApp {
                 actions = render_track_rows(
                     ui,
                     theme,
+                    language,
+                    &cache_dir,
                     &self.local_tracks,
                     current_source.as_ref(),
                     self.player.is_playing,
@@ -1385,11 +1530,13 @@ impl MusicApp {
 
     fn youtube_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
         let response = tab_search_input(
             ui,
             theme,
             &mut self.yt_input,
-            Tab::YouTube.search_hint(),
+            Tab::YouTube.search_hint_for(language),
             &mut self.active_input_tab,
             Tab::YouTube,
         );
@@ -1400,7 +1547,7 @@ impl MusicApp {
         let mut search_clicked = false;
         let mut clear_cache_clicked = false;
         ui.horizontal(|ui| {
-            let button = Button::new(RichText::new("Найти").size(13.5).color(Color32::WHITE))
+            let button = Button::new(RichText::new(t.search).size(13.5).color(Color32::WHITE))
                 .fill(theme.accent)
                 .stroke(Stroke::NONE)
                 .rounding(Rounding::same(theme.radius_sm()));
@@ -1409,7 +1556,7 @@ impl MusicApp {
             }
 
             let clear_button = Button::new(
-                RichText::new("Очистить кэш YouTube")
+                RichText::new(t.clear_youtube_cache)
                     .size(12.5)
                     .color(theme.text_muted),
             )
@@ -1420,9 +1567,9 @@ impl MusicApp {
             }
 
             let status = if self.is_searching {
-                Some("Ищу...".to_owned())
+                Some(t.status_searching.to_owned())
             } else if self.is_caching {
-                Some("Скачиваю / кэширую...".to_owned())
+                Some(t.status_caching.to_owned())
             } else {
                 self.yt_status.clone()
             };
@@ -1442,10 +1589,13 @@ impl MusicApp {
                         &cache_dir,
                         self.config.max_cache_mb.saturating_mul(1024 * 1024),
                     );
-                    self.yt_status = Some("Кэш YouTube очищен".to_owned());
+                    self.yt_status = Some(t.status_youtube_cache_cleared.to_owned());
+                    self.refresh_cache_stats();
                 }
                 Err(err) => {
-                    self.yt_status = Some(format!("Не удалось очистить кэш: {err}"));
+                    self.yt_status = Some(
+                        t.status_cache_clear_failed.replace("{error}", &err),
+                    );
                 }
             }
         }
@@ -1456,12 +1606,13 @@ impl MusicApp {
 
         if self.yt_results.is_empty() && self.yt_related.is_empty() {
             if !self.is_searching {
-                empty_state(ui, "Введите запрос и нажмите «Найти»");
+                empty_state(ui, t.empty_youtube_prompt);
             }
             return;
         }
 
         let current_source = self.current_track().map(|track| track.source.clone());
+        let cache_dir = self.config.cache_dir();
         let mut results_actions = RowActions::default();
         let mut related_actions = RowActions::default();
         ScrollArea::vertical()
@@ -1472,6 +1623,8 @@ impl MusicApp {
                     results_actions = render_track_rows(
                         ui,
                         theme,
+                        language,
+                        &cache_dir,
                         &self.yt_results,
                         current_source.as_ref(),
                         self.player.is_playing,
@@ -1481,7 +1634,7 @@ impl MusicApp {
                     ui.add_space(12.0);
                     ui.add(
                         Label::new(
-                            RichText::new("Похожее")
+                            RichText::new(t.similar)
                                 .size(16.0)
                                 .strong()
                                 .color(theme.text_primary),
@@ -1492,6 +1645,8 @@ impl MusicApp {
                     related_actions = render_track_rows(
                         ui,
                         theme,
+                        language,
+                        &cache_dir,
                         &self.yt_related,
                         current_source.as_ref(),
                         self.player.is_playing,
@@ -1499,7 +1654,17 @@ impl MusicApp {
                 }
             });
 
-        if let Some(index) = results_actions.add_to_playlist {
+        if let Some(index) = results_actions.remove_from_cache {
+            if let Some(track) = self.yt_results.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.yt_status = Some(status);
+            }
+        } else if let Some(index) = related_actions.remove_from_cache {
+            if let Some(track) = self.yt_related.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.yt_status = Some(status);
+            }
+        } else if let Some(index) = results_actions.add_to_playlist {
             if let Some(track) = self.yt_results.get(index).cloned() {
                 self.playlist_add_track = Some(track);
             }
@@ -1524,11 +1689,13 @@ impl MusicApp {
 
     fn soundcloud_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
         let response = tab_search_input(
             ui,
             theme,
             &mut self.sc_input,
-            Tab::SoundCloud.search_hint(),
+            Tab::SoundCloud.search_hint_for(language),
             &mut self.active_input_tab,
             Tab::SoundCloud,
         );
@@ -1538,7 +1705,7 @@ impl MusicApp {
 
         let mut search_clicked = false;
         ui.horizontal(|ui| {
-            let button = Button::new(RichText::new("Найти").size(13.5).color(Color32::WHITE))
+            let button = Button::new(RichText::new(t.search).size(13.5).color(Color32::WHITE))
                 .fill(theme.accent)
                 .stroke(Stroke::NONE)
                 .rounding(Rounding::same(theme.radius_sm()));
@@ -1547,9 +1714,9 @@ impl MusicApp {
             }
 
             let status = if self.sc_searching {
-                Some("Ищу...".to_owned())
+                Some(t.status_searching.to_owned())
             } else if self.is_sc_caching {
-                Some("Скачиваю / кэширую...".to_owned())
+                Some(t.status_caching.to_owned())
             } else {
                 self.sc_status.clone()
             };
@@ -1568,12 +1735,13 @@ impl MusicApp {
 
         if self.sc_results.is_empty() {
             if !self.sc_searching {
-                empty_state(ui, "Введите запрос и нажмите «Найти»");
+                empty_state(ui, t.empty_youtube_prompt);
             }
             return;
         }
 
         let current_source = self.current_track().map(|track| track.source.clone());
+        let cache_dir = self.config.cache_dir();
         let mut actions = RowActions::default();
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1582,13 +1750,20 @@ impl MusicApp {
                 actions = render_soundcloud_rows(
                     ui,
                     theme,
+                    language,
+                    &cache_dir,
                     &self.sc_results,
                     current_source.as_ref(),
                     self.player.is_playing,
                 );
             });
 
-        if let Some(index) = actions.add_to_playlist {
+        if let Some(index) = actions.remove_from_cache {
+            if let Some(track) = self.sc_results.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.sc_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
             if let Some(track) = self.sc_results.get(index).cloned() {
                 self.playlist_add_track = Some(track);
             }
@@ -1599,28 +1774,43 @@ impl MusicApp {
                 if !self.queue.iter().any(|item| item.source == track.source) {
                     self.queue.push(track);
                 }
+                self.queue_status = Some(t.status_added_to_queue.to_owned());
             }
         }
     }
 
     fn queue_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
         tab_search_input(
             ui,
             theme,
             &mut self.queue_query,
-            Tab::Queue.search_hint(),
+            Tab::Queue.search_hint_for(language),
             &mut self.active_input_tab,
             Tab::Queue,
         );
+        if let Some(status) = self.queue_status.as_deref() {
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(
+                    RichText::new(status)
+                        .size(12.5)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+        }
         ui.add_space(20.0);
 
         if self.queue.is_empty() {
-            empty_state(ui, "Очередь пуста");
+            empty_state(ui, t.queue_empty);
             return;
         }
 
         let current_source = self.current_track().map(|track| track.source.clone());
+        let cache_dir = self.config.cache_dir();
         let mut actions = RowActions::default();
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1629,12 +1819,19 @@ impl MusicApp {
                 actions = render_track_rows(
                     ui,
                     theme,
+                    language,
+                    &cache_dir,
                     &self.queue,
                     current_source.as_ref(),
                     self.player.is_playing,
                 );
             });
-        if let Some(index) = actions.add_to_playlist {
+        if let Some(index) = actions.remove_from_cache {
+            if let Some(track) = self.queue.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.queue_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
             if let Some(track) = self.queue.get(index).cloned() {
                 self.playlist_add_track = Some(track);
             }
@@ -1644,13 +1841,53 @@ impl MusicApp {
     }
 
     fn settings_tab_ui(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.settings_tab_content(ui);
+            });
+    }
+
+    fn settings_tab_content(&mut self, ui: &mut egui::Ui) {
+        let language = self.config.language;
+        let t = i18n::tr(language);
         let theme_snapshot = self.theme;
         let mut theme = self.theme;
         let mut changed = false;
+        let mut new_language: Option<Language> = None;
 
+        // Переключатель языка: две radio-кнопки, применяется без перезапуска.
+        let mut selected_language = language;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t.language)
+                    .size(13.0)
+                    .color(theme.text_muted),
+            );
+            ui.selectable_value(
+                &mut selected_language,
+                Language::En,
+                t.language_english,
+            );
+            ui.selectable_value(
+                &mut selected_language,
+                Language::Ru,
+                t.language_russian,
+            );
+        });
+        if selected_language != language {
+            new_language = Some(selected_language);
+        }
+
+        ui.add_space(12.0);
+        let theme_name = if theme.name() == "Custom" {
+            t.custom_theme
+        } else {
+            theme.name()
+        };
         ui.add(
             Label::new(
-                RichText::new(format!("Тема: {}", theme.name()))
+                RichText::new(format!("{}: {}", t.theme, theme_name))
                     .size(13.0)
                     .color(theme.text_muted),
             )
@@ -1682,7 +1919,7 @@ impl MusicApp {
 
         ui.add_space(16.0);
         ui.label(
-            RichText::new("Цвета")
+            RichText::new(t.colors)
                 .size(15.0)
                 .strong()
                 .color(theme.text_primary),
@@ -1699,7 +1936,7 @@ impl MusicApp {
                     .num_columns(2)
                     .spacing([18.0, 8.0])
                     .show(ui, |ui| {
-                        if color_edit_row(ui, "Акцент", theme.text_muted, &mut theme.accent) {
+                        if color_edit_row(ui, t.color_accent, theme.text_muted, &mut theme.accent) {
                             let [r, g, b, _] = theme.accent.to_srgba_unmultiplied();
                             theme.accent_hover = Color32::from_rgb(
                                 r.saturating_add(18),
@@ -1710,26 +1947,26 @@ impl MusicApp {
                         }
                         ui.end_row();
 
-                        changed |= color_edit_row(ui, "Фон", theme.text_muted, &mut theme.bg_primary);
+                        changed |= color_edit_row(ui, t.color_bg, theme.text_muted, &mut theme.bg_primary);
                         ui.end_row();
-                        changed |= color_edit_row(ui, "Панели", theme.text_muted, &mut theme.bg_secondary);
+                        changed |= color_edit_row(ui, t.color_panels, theme.text_muted, &mut theme.bg_secondary);
                         ui.end_row();
-                        changed |= color_edit_row(ui, "Поверхности", theme.text_muted, &mut theme.surface);
+                        changed |= color_edit_row(ui, t.color_surface, theme.text_muted, &mut theme.surface);
                         ui.end_row();
-                        changed |= color_edit_row(ui, "Основной текст", theme.text_muted, &mut theme.text_primary);
+                        changed |= color_edit_row(ui, t.color_text_primary, theme.text_muted, &mut theme.text_primary);
                         ui.end_row();
-                        changed |= color_edit_row(ui, "Второстепенный текст", theme.text_muted, &mut theme.text_muted);
+                        changed |= color_edit_row(ui, t.color_text_muted, theme.text_muted, &mut theme.text_muted);
                         ui.end_row();
-                        changed |= color_edit_row(ui, "Наведение", theme.text_muted, &mut theme.accent_hover);
+                        changed |= color_edit_row(ui, t.color_hover, theme.text_muted, &mut theme.accent_hover);
                         ui.end_row();
-                        changed |= color_edit_row(ui, "Ошибка", theme.text_muted, &mut theme.danger);
+                        changed |= color_edit_row(ui, t.color_danger, theme.text_muted, &mut theme.danger);
                         ui.end_row();
                     });
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Скругление")
+                        RichText::new(t.rounding)
                             .size(13.0)
                             .color(theme.text_muted),
                     );
@@ -1742,7 +1979,7 @@ impl MusicApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Отступы")
+                        RichText::new(t.spacing)
                             .size(13.0)
                             .color(theme.text_muted),
                     );
@@ -1759,7 +1996,7 @@ impl MusicApp {
         if ui
             .add(
                 Button::new(
-                    RichText::new("Сбросить к Mellow Dark")
+                    RichText::new(t.reset_theme)
                         .size(13.0)
                         .color(theme.text_muted),
                 )
@@ -1780,15 +2017,81 @@ impl MusicApp {
         } else if self.theme != theme_snapshot {
             self.theme = theme_snapshot;
         }
+
+        let cache_theme = self.theme;
+        let total_bytes = self
+            .cache_sc_bytes
+            .saturating_add(self.cache_yt_bytes)
+            .saturating_add(self.cache_covers_bytes);
+        let breakdown = t
+            .cache_breakdown
+            .replace("{sc}", &format_mb(self.cache_sc_bytes, t.mb_unit))
+            .replace("{yt}", &format_mb(self.cache_yt_bytes, t.mb_unit))
+            .replace("{covers}", &format_mb(self.cache_covers_bytes, t.mb_unit))
+            .replace("{total}", &format_mb(total_bytes, t.mb_unit));
+        let cache_status = self.cache_action_status.clone();
+        let mut clear_cache_clicked = false;
+
+        ui.add_space(18.0);
+        ui.label(
+            RichText::new(t.cache)
+                .size(15.0)
+                .strong()
+                .color(cache_theme.text_primary),
+        );
+        ui.add_space(8.0);
+        Frame::none()
+            .fill(cache_theme.surface)
+            .rounding(Rounding::same(cache_theme.radius_md()))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(breakdown)
+                        .size(13.0)
+                        .color(cache_theme.text_primary),
+                );
+                ui.add_space(8.0);
+                let clear_button = Button::new(
+                    RichText::new(t.clear_all_cache)
+                        .size(12.5)
+                        .color(Color32::WHITE),
+                )
+                .fill(cache_theme.danger)
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(cache_theme.radius_sm()));
+                if ui.add(clear_button).clicked() {
+                    clear_cache_clicked = true;
+                }
+                if let Some(status) = cache_status.as_deref() {
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(status)
+                                .size(12.5)
+                                .color(cache_theme.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                }
+            });
+
+        if clear_cache_clicked {
+            self.clear_all_cache_action();
+        }
+        if let Some(language) = new_language {
+            self.set_language(language);
+        }
     }
 
     fn playlists_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
         let response = tab_search_input(
             ui,
             theme,
             &mut self.playlist_name_input,
-            Tab::Playlists.search_hint(),
+            Tab::Playlists.search_hint_for(language),
             &mut self.active_input_tab,
             Tab::Playlists,
         );
@@ -1799,7 +2102,7 @@ impl MusicApp {
         let mut create_clicked = false;
         ui.horizontal(|ui| {
             let button = Button::new(
-                RichText::new("Создать плейлист")
+                RichText::new(t.create_playlist)
                     .size(13.0)
                     .color(Color32::WHITE),
             )
@@ -1824,7 +2127,7 @@ impl MusicApp {
         if create_clicked || submitted {
             let name = self.playlist_name_input.trim().to_owned();
             if name.is_empty() {
-                self.playlist_status = Some("Введите название плейлиста".to_owned());
+                self.playlist_status = Some(t.playlist_name_required.to_owned());
             } else {
                 let id = self.new_playlist_id();
                 self.playlists.push(Playlist {
@@ -1841,16 +2144,18 @@ impl MusicApp {
         ui.add_space(12.0);
 
         if self.playlists.is_empty() {
-            empty_state(ui, "Плейлистов пока нет — создайте первый");
+            empty_state(ui, t.playlists_empty);
             return;
         }
 
         let current_source = self.current_track().map(|track| track.source.clone());
         let is_playing = self.player.is_playing;
+        let cache_dir = self.config.cache_dir();
         let mut select_id = None;
         let mut delete_playlist = false;
         let mut play_index = None;
         let mut remove_index = None;
+        let mut remove_cache_index = None;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1895,7 +2200,7 @@ impl MusicApp {
                             .selectable(false),
                         );
                         let remove_playlist = Button::new(
-                            RichText::new("Удалить плейлист")
+                            RichText::new(t.delete_playlist)
                                 .size(12.0)
                                 .color(theme.text_muted),
                         )
@@ -1909,7 +2214,7 @@ impl MusicApp {
                     if playlist.tracks.is_empty() {
                         ui.add(
                             Label::new(
-                                RichText::new("В плейлисте пока нет треков")
+                                RichText::new(t.playlist_empty)
                                     .size(12.5)
                                     .color(theme.text_muted),
                             )
@@ -1919,12 +2224,15 @@ impl MusicApp {
                         let actions = render_playlist_rows(
                             ui,
                             theme,
+                            language,
+                            &cache_dir,
                             &playlist.tracks,
                             current_source.as_ref(),
                             is_playing,
                         );
                         play_index = actions.play;
                         remove_index = actions.remove;
+                        remove_cache_index = actions.remove_from_cache;
                     }
                 }
             });
@@ -1945,6 +2253,11 @@ impl MusicApp {
         if !deleted && !selected_changed {
             if let Some(index) = play_index {
                 self.select_track_from(TrackList::Playlist, index);
+            } else if let Some(index) = remove_cache_index {
+                if let Some(track) = self.selected_playlist_tracks().get(index).cloned() {
+                    let status = self.remove_cached_track(&track);
+                    self.playlist_status = Some(status);
+                }
             } else if let Some(index) = remove_index {
                 if let Some(id) = self.selected_playlist.clone() {
                     if let Some(playlist) = self.playlists.iter_mut().find(|p| p.id == id) {
@@ -1960,18 +2273,23 @@ impl MusicApp {
 
     fn history_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
+        let language = self.config.language;
+        let t = i18n::tr(language);
         let mut clear_clicked = false;
         ui.horizontal(|ui| {
             ui.add(
                 Label::new(
-                    RichText::new(format!("Последние прослушанные треки: {}", self.history.len()))
-                        .size(13.0)
-                        .color(theme.text_muted),
+                    RichText::new(
+                        t.history_count
+                            .replace("{count}", &self.history.len().to_string()),
+                    )
+                    .size(13.0)
+                    .color(theme.text_muted),
                 )
                 .selectable(false),
             );
             let clear_button = Button::new(
-                RichText::new("Очистить историю")
+                RichText::new(t.clear_history)
                     .size(12.5)
                     .color(theme.text_muted),
             )
@@ -1990,7 +2308,7 @@ impl MusicApp {
         ui.add_space(12.0);
 
         if self.history.is_empty() {
-            empty_state(ui, "История пока пуста");
+            empty_state(ui, t.history_empty);
             return;
         }
 
@@ -1998,6 +2316,7 @@ impl MusicApp {
         display.reverse();
         let display_len = display.len();
         let current_source = self.current_track().map(|track| track.source.clone());
+        let cache_dir = self.config.cache_dir();
         let mut actions = RowActions::default();
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -2006,13 +2325,20 @@ impl MusicApp {
                 actions = render_track_rows(
                     ui,
                     theme,
+                    language,
+                    &cache_dir,
                     &display,
                     current_source.as_ref(),
                     self.player.is_playing,
                 );
             });
 
-        if let Some(index) = actions.add_to_playlist {
+        if let Some(index) = actions.remove_from_cache {
+            if let Some(track) = display.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.cache_action_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
             if let Some(track) = display.get(index).cloned() {
                 self.playlist_add_track = Some(track);
             }
@@ -2029,13 +2355,14 @@ impl MusicApp {
             return;
         };
         let theme = self.theme;
+        let t = i18n::tr(self.config.language);
         let mut close = false;
         let mut add_to_id: Option<String> = None;
         let mut create_new = false;
 
         let playlists = &self.playlists;
         let name_input = &mut self.playlist_name_input;
-        egui::Window::new("Добавить в плейлист")
+        egui::Window::new(t.dialog_add_to_playlist)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2052,7 +2379,7 @@ impl MusicApp {
                 if playlists.is_empty() {
                     ui.add(
                         Label::new(
-                            RichText::new("Плейлистов пока нет — создайте новый.")
+                            RichText::new(t.playlist_dialog_empty)
                                 .size(12.5)
                                 .color(theme.text_muted),
                         )
@@ -2068,7 +2395,8 @@ impl MusicApp {
                                     .iter()
                                     .any(|item| item.source == track.source);
                                 let label = if already {
-                                    format!("{} (уже добавлен)", playlist.name)
+                                    t.already_added
+                                        .replace("{name}", &playlist.name)
                                 } else {
                                     playlist.name.clone()
                                 };
@@ -2086,14 +2414,14 @@ impl MusicApp {
                 ui.add_space(8.0);
                 ui.add(
                     TextEdit::singleline(name_input)
-                        .hint_text("Название нового плейлиста…")
+                        .hint_text(t.search_playlists)
                         .desired_width(230.0)
                         .text_color(theme.text_primary),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let create_button = Button::new(
-                        RichText::new("Создать и добавить")
+                        RichText::new(t.create_and_add)
                             .size(12.5)
                             .color(Color32::WHITE),
                     )
@@ -2104,7 +2432,7 @@ impl MusicApp {
                         create_new = true;
                     }
                     let cancel_button = Button::new(
-                        RichText::new("Отмена")
+                        RichText::new(t.cancel)
                             .size(12.5)
                             .color(theme.text_muted),
                     )
@@ -2136,7 +2464,8 @@ impl MusicApp {
         if create_new {
             let name = self.playlist_name_input.trim().to_owned();
             let name = if name.is_empty() {
-                format!("Плейлист {}", self.playlists.len() + 1)
+                t.playlist_default_name
+                    .replace("{number}", &(self.playlists.len() + 1).to_string())
             } else {
                 name
             };
@@ -2223,14 +2552,18 @@ fn empty_state(ui: &mut egui::Ui, message: &str) {
 fn render_track_rows(
     ui: &mut egui::Ui,
     theme: Theme,
+    language: Language,
+    cache_dir: &Path,
     tracks: &[Track],
     current_source: Option<&TrackSource>,
     is_playing: bool,
 ) -> RowActions {
+    let t = i18n::tr(language);
     let mut actions = RowActions::default();
 
     for (index, track) in tracks.iter().enumerate() {
         let selected = current_source.is_some_and(|source| source == &track.source);
+        let cached = cache::is_track_cached(cache_dir, track);
         let indicator = if selected {
             if is_playing {
                 "⏸".to_owned()
@@ -2253,6 +2586,7 @@ fn render_track_rows(
 
         let mut row_play_clicked = false;
         let mut add_clicked = false;
+        let mut remove_cache_clicked = false;
         Frame::none()
             .fill(row_fill)
             .rounding(Rounding::same(theme.radius_md()))
@@ -2273,7 +2607,8 @@ fn render_track_rows(
                             .selectable(false),
                         );
 
-                        let title_w = (ui.available_width() - 190.0).max(80.0);
+                        let reserve = if cached { 270.0 } else { 190.0 };
+                        let title_w = (ui.available_width() - reserve).max(80.0);
                         let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
                         let title_response = ui
                             .allocate_ui_with_layout(
@@ -2320,7 +2655,7 @@ fn render_track_rows(
                                 .selectable(false),
                             );
                             let add_button = Button::new(
-                                RichText::new("+ В плейлист")
+                                RichText::new(t.add_to_playlist_button)
                                     .size(12.0)
                                     .color(theme.text_muted),
                             )
@@ -2329,12 +2664,30 @@ fn render_track_rows(
                             if ui.add_sized([98.0, 28.0], add_button).clicked() {
                                 add_clicked = true;
                             }
+                            if cached {
+                                let cache_button = Button::new(
+                                    RichText::new(t.cached_badge)
+                                        .size(12.0)
+                                        .color(theme.text_muted),
+                                )
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(theme.radius_sm()));
+                                if ui
+                                    .add_sized([64.0, 28.0], cache_button)
+                                    .on_hover_text(t.remove_from_cache)
+                                    .clicked()
+                                {
+                                    remove_cache_clicked = true;
+                                }
+                            }
                         });
                     },
                 );
             });
 
-        if add_clicked {
+        if remove_cache_clicked {
+            actions.remove_from_cache = Some(index);
+        } else if add_clicked {
             actions.add_to_playlist = Some(index);
         } else if row_play_clicked {
             actions.play = Some(index);
@@ -2347,14 +2700,18 @@ fn render_track_rows(
 fn render_soundcloud_rows(
     ui: &mut egui::Ui,
     theme: Theme,
+    language: Language,
+    cache_dir: &Path,
     tracks: &[Track],
     current_source: Option<&TrackSource>,
     is_playing: bool,
 ) -> RowActions {
+    let t = i18n::tr(language);
     let mut actions = RowActions::default();
 
     for (index, track) in tracks.iter().enumerate() {
         let selected = current_source.is_some_and(|source| source == &track.source);
+        let cached = cache::is_track_cached(cache_dir, track);
         let indicator = if selected {
             if is_playing {
                 "⏸".to_owned()
@@ -2374,6 +2731,7 @@ fn render_soundcloud_rows(
         } else {
             Color32::TRANSPARENT
         };
+        let mut remove_cache_clicked = false;
 
         Frame::none()
             .fill(row_fill)
@@ -2395,7 +2753,8 @@ fn render_soundcloud_rows(
                             .selectable(false),
                         );
 
-                        let title_w = (ui.available_width() - 345.0).max(80.0);
+                        let reserve = if cached { 420.0 } else { 345.0 };
+                        let title_w = (ui.available_width() - reserve).max(80.0);
                         let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(title_w, text_h),
@@ -2434,7 +2793,7 @@ fn render_soundcloud_rows(
                         );
 
                         let play_button =
-                            Button::new(RichText::new("Играть").size(12.5).color(Color32::WHITE))
+                            Button::new(RichText::new(t.play).size(12.5).color(Color32::WHITE))
                                 .fill(theme.accent)
                                 .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(theme.radius_sm()));
@@ -2443,7 +2802,7 @@ fn render_soundcloud_rows(
                         }
 
                         let queue_button = Button::new(
-                            RichText::new("В очередь")
+                            RichText::new(t.add_to_queue)
                                 .size(12.5)
                                 .color(theme.text_primary),
                         )
@@ -2454,7 +2813,7 @@ fn render_soundcloud_rows(
                         }
 
                         let add_button = Button::new(
-                            RichText::new("+ В плейлист")
+                            RichText::new(t.add_to_playlist_button)
                                 .size(12.0)
                                 .color(theme.text_muted),
                         )
@@ -2463,9 +2822,29 @@ fn render_soundcloud_rows(
                         if ui.add_sized([98.0, 28.0], add_button).clicked() {
                             actions.add_to_playlist = Some(index);
                         }
+
+                        if cached {
+                            let cache_button = Button::new(
+                                RichText::new(t.cached_badge)
+                                    .size(12.0)
+                                    .color(theme.text_muted),
+                            )
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            if ui
+                                .add_sized([64.0, 28.0], cache_button)
+                                .on_hover_text(t.remove_from_cache)
+                                .clicked()
+                            {
+                                remove_cache_clicked = true;
+                            }
+                        }
                     },
                 );
             });
+        if remove_cache_clicked {
+            actions.remove_from_cache = Some(index);
+        }
     }
 
     actions
@@ -2474,14 +2853,18 @@ fn render_soundcloud_rows(
 fn render_playlist_rows(
     ui: &mut egui::Ui,
     theme: Theme,
+    language: Language,
+    cache_dir: &Path,
     tracks: &[Track],
     current_source: Option<&TrackSource>,
     is_playing: bool,
 ) -> RowActions {
+    let t = i18n::tr(language);
     let mut actions = RowActions::default();
 
     for (index, track) in tracks.iter().enumerate() {
         let selected = current_source.is_some_and(|source| source == &track.source);
+        let cached = cache::is_track_cached(cache_dir, track);
         let indicator = if selected {
             if is_playing {
                 "⏸".to_owned()
@@ -2501,6 +2884,7 @@ fn render_playlist_rows(
         } else {
             Color32::TRANSPARENT
         };
+        let mut remove_cache_clicked = false;
 
         Frame::none()
             .fill(row_fill)
@@ -2522,7 +2906,8 @@ fn render_playlist_rows(
                             .selectable(false),
                         );
 
-                        let title_w = (ui.available_width() - 245.0).max(80.0);
+                        let reserve = if cached { 320.0 } else { 245.0 };
+                        let title_w = (ui.available_width() - reserve).max(80.0);
                         let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(title_w, text_h),
@@ -2561,7 +2946,7 @@ fn render_playlist_rows(
                         );
 
                         let play_button =
-                            Button::new(RichText::new("Играть").size(12.5).color(Color32::WHITE))
+                            Button::new(RichText::new(t.play).size(12.5).color(Color32::WHITE))
                                 .fill(theme.accent)
                                 .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(theme.radius_sm()));
@@ -2570,7 +2955,7 @@ fn render_playlist_rows(
                         }
 
                         let remove_button = Button::new(
-                            RichText::new("Удалить")
+                            RichText::new(t.delete)
                                 .size(12.5)
                                 .color(theme.text_muted),
                         )
@@ -2579,9 +2964,29 @@ fn render_playlist_rows(
                         if ui.add_sized([72.0, 28.0], remove_button).clicked() {
                             actions.remove = Some(index);
                         }
+
+                        if cached {
+                            let cache_button = Button::new(
+                                RichText::new(t.cached_badge)
+                                    .size(12.0)
+                                    .color(theme.text_muted),
+                            )
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            if ui
+                                .add_sized([64.0, 28.0], cache_button)
+                                .on_hover_text(t.remove_from_cache)
+                                .clicked()
+                            {
+                                remove_cache_clicked = true;
+                            }
+                        }
                     },
                 );
             });
+        if remove_cache_clicked {
+            actions.remove_from_cache = Some(index);
+        }
     }
 
     actions
@@ -2657,7 +3062,7 @@ impl eframe::App for MusicApp {
 }
 
 /// Сканирует папки локальной библиотеки в фоне (для старта приложения).
-fn scan_folders(folders: &[PathBuf]) -> Vec<Track> {
+fn scan_folders(folders: &[PathBuf], language: Language) -> Vec<Track> {
     let mut seen = HashSet::new();
     let mut tracks = Vec::new();
     for folder in folders {
@@ -2674,7 +3079,7 @@ fn scan_folders(folders: &[PathBuf]) -> Vec<Track> {
                 continue;
             }
             if seen.insert(path.to_path_buf()) {
-                tracks.push(read_track(path));
+                tracks.push(read_track(path, language));
             }
         }
     }
@@ -2696,33 +3101,13 @@ fn track_cover_key(track: &Track) -> String {
     }
 }
 
-/// Декодирует байты изображения в текстуру egui (вызывается в UI-потоке).
-fn cover_texture_from_bytes(
-    ctx: &egui::Context,
-    bytes: &[u8],
-    request_id: u64,
-) -> Option<TextureHandle> {
-    let image = image::load_from_memory(bytes).ok()?;
-    let rgba = image.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    if size[0] == 0 || size[1] == 0 {
-        return None;
-    }
-    let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture(
-        format!("cover_{request_id}"),
-        color_image,
-        TextureOptions::LINEAR,
-    ))
-}
-
 /// Читает метаданные локального аудиофайла через lofty.
-fn read_track(path: &Path) -> Track {
+fn read_track(path: &Path, language: Language) -> Track {
     let mut title = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let mut artist = "Неизвестный исполнитель".to_owned();
+    let mut artist = i18n::tr(language).unknown_artist.to_owned();
     let mut duration_secs = 0_u32;
 
     if let Ok(tagged_file) = lofty::read_from_path(path) {
@@ -2760,6 +3145,20 @@ fn read_track(path: &Path) -> Track {
 }
 
 /// Точная высота двух строк (название + исполнитель) с учётом шрифтов egui.
+fn format_mb(bytes: u64, unit: &str) -> String {
+    format!("{:.1} {unit}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn paths_same(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn stacked_text_height(ui: &egui::Ui, title_size: f32, artist_size: f32, gap: f32) -> f32 {
     ui.ctx().fonts(|fonts| {
         fonts.row_height(&FontId::proportional(title_size))

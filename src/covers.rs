@@ -1,30 +1,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use eframe::egui::ColorImage;
+
 use crate::models::{Track, TrackSource};
 
-/// Каталог кэша обложек: `~/.cache/nmb/covers/` (с учётом XDG/переменных окружения).
-pub fn covers_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("NMB_COVERS_CACHE_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    if let Some(cache_home) = std::env::var_os("XDG_CACHE_HOME") {
-        if !cache_home.is_empty() {
-            return PathBuf::from(cache_home).join("nmb/covers");
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".cache/nmb/covers");
-        }
-    }
-    std::env::temp_dir().join("nmb/covers")
-}
+/// Размер, до которого уменьшается обложка перед загрузкой в текстуру.
+pub const COVER_THUMB_SIZE: u32 = 128;
 
-/// Извлекает обложку локального файла через lofty.
-/// Вызывается только для текущего трека при запуске воспроизведения.
+/// Извлекает первую картинку из тегов локального файла через lofty.
+/// Вызывается лениво и только в фоновом потоке при запуске трека.
 pub fn load_local_cover(path: &Path) -> Option<Vec<u8>> {
     use lofty::prelude::*;
 
@@ -38,15 +23,6 @@ pub fn load_local_cover(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     Some(data.to_vec())
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 fn sanitize_component(value: &str) -> String {
@@ -68,19 +44,32 @@ fn sanitize_component(value: &str) -> String {
     }
 }
 
-/// Путь к локальному файлу кэша для обложки сетевого трека.
-pub fn cover_cache_path(track: &Track) -> Option<PathBuf> {
-    let url = track.cover_url.as_deref()?.trim();
-    if url.is_empty() {
-        return None;
+fn cover_cache_id(track: &Track) -> Option<String> {
+    match &track.source {
+        TrackSource::Local(_) => None,
+        TrackSource::YouTube(id) => {
+            let id = id.trim();
+            (!id.is_empty()).then(|| sanitize_component(id))
+        }
+        TrackSource::SoundCloud { id, .. } => {
+            let id = id.trim();
+            (!id.is_empty()).then(|| sanitize_component(id))
+        }
     }
-    let key = match &track.source {
-        TrackSource::Local(_) => return None,
-        TrackSource::YouTube(id) => format!("yt_{}", sanitize_component(id)),
-        TrackSource::SoundCloud { id, .. } => format!("sc_{}", sanitize_component(id)),
-    };
-    let hash = fnv1a(url.as_bytes());
-    Some(covers_cache_dir().join(format!("{key}_{hash:016x}.img")))
+}
+
+/// Ищет существующий файл обложки в `{cache_dir}/covers/` среди
+/// поддерживаемых расширений; если файла ещё нет, возвращает путь `{id}.img`.
+pub fn cover_cache_path_in(cache_dir: &Path, track: &Track) -> Option<PathBuf> {
+    let id = cover_cache_id(track)?;
+    let dir = crate::cache::covers_dir(cache_dir);
+    for ext in ["img", "jpg", "jpeg", "png"] {
+        let candidate = dir.join(format!("{id}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    Some(dir.join(format!("{id}.img")))
 }
 
 fn fetch_url_bytes(url: &str) -> Option<Vec<u8>> {
@@ -90,7 +79,12 @@ fn fetch_url_bytes(url: &str) -> Option<Vec<u8>> {
     }
 
     if let Ok(output) = Command::new("curl")
-        .args(["-L", "--fail", "--silent", "--show-error", "--max-time", "20", url])
+        .args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            url,
+        ])
         .output()
     {
         if output.status.success() && !output.stdout.is_empty() {
@@ -130,13 +124,17 @@ fn save_cache_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Загружает байты обложки для трека: локально через lofty или из сетевого кэша.
-/// Функция блокирующая — вызывается из фонового потока.
-pub fn load_cover_bytes(track: &Track) -> Option<Vec<u8>> {
+/// Загружает байты обложки трека: локально через lofty или из сетевого кэша
+/// (`{cache_dir}/covers/{id}.img` с запасными `.jpg`/`.png`).
+pub fn load_cover_bytes_in(cache_dir: &Path, track: &Track) -> Option<Vec<u8>> {
     match &track.source {
         TrackSource::Local(path) => load_local_cover(path),
         TrackSource::YouTube(_) | TrackSource::SoundCloud { .. } => {
-            let cache_path = cover_cache_path(track)?;
+            let url = track.cover_url.as_deref().map(str::trim)?;
+            if url.is_empty() {
+                return None;
+            }
+            let cache_path = cover_cache_path_in(cache_dir, track)?;
             if let Ok(metadata) = std::fs::metadata(&cache_path) {
                 if metadata.is_file() && metadata.len() > 0 {
                     if let Ok(bytes) = std::fs::read(&cache_path) {
@@ -147,7 +145,6 @@ pub fn load_cover_bytes(track: &Track) -> Option<Vec<u8>> {
                 }
             }
 
-            let url = track.cover_url.as_deref()?.trim();
             let bytes = fetch_url_bytes(url)?;
             if let Err(err) = save_cache_file(&cache_path, &bytes) {
                 eprintln!("[covers] {err}");
@@ -157,39 +154,101 @@ pub fn load_cover_bytes(track: &Track) -> Option<Vec<u8>> {
     }
 }
 
+/// Декодирует байты обложки и уменьшает её до `128x128` (ColorImage).
+/// Выполняется в фоновом потоке, чтобы не декодировать картинки в UI-потоке.
+fn decode_cover_image(bytes: &[u8]) -> Option<ColorImage> {
+    let image = image::load_from_memory(bytes).ok()?;
+    let resized = image.resize_to_fill(
+        COVER_THUMB_SIZE,
+        COVER_THUMB_SIZE,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    if size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+/// Полный путь фоновой загрузки обложки: получить байты (lofty / кэш / HTTP),
+/// декодировать и уменьшить до 128x128. Возвращает готовый `ColorImage`.
+pub fn load_cover_image(cache_dir: &Path, track: &Track) -> Option<ColorImage> {
+    let bytes = load_cover_bytes_in(cache_dir, track)?;
+    decode_cover_image(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::io::Cursor;
 
-    #[test]
-    fn remote_cache_path_is_stable_and_source_specific() {
-        let yt = Track {
+    fn online_track(source: TrackSource) -> Track {
+        Track {
             title: "T".to_owned(),
             artist: "A".to_owned(),
             duration_secs: 1,
-            source: TrackSource::YouTube("abc".to_owned()),
+            source,
             cover_art: None,
             cover_url: Some("https://img.example/1.jpg".to_owned()),
-        };
-        let sc = Track {
-            source: TrackSource::SoundCloud {
-                id: "abc".to_owned(),
-                url: "https://soundcloud.com/x/y".to_owned(),
-            },
-            ..yt.clone()
-        };
-        let yt_path = cover_cache_path(&yt).unwrap();
-        let sc_path = cover_cache_path(&sc).unwrap();
-        assert_ne!(yt_path, sc_path);
-        assert!(yt_path.to_string_lossy().contains("yt_abc_"));
-        assert!(sc_path.to_string_lossy().contains("sc_abc_"));
+        }
+    }
 
+    #[test]
+    fn cover_cache_path_uses_id_and_finds_existing_extensions() {
+        let base = std::env::temp_dir().join(format!(
+            "nmb-covers-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let yt = online_track(TrackSource::YouTube("yt123".to_owned()));
+        let sc = online_track(TrackSource::SoundCloud {
+            id: "sc456".to_owned(),
+            url: "https://soundcloud.com/x/y".to_owned(),
+        });
+        assert_eq!(
+            cover_cache_path_in(&base, &yt).unwrap(),
+            base.join("covers/yt123.img")
+        );
+        assert_eq!(
+            cover_cache_path_in(&base, &sc).unwrap(),
+            base.join("covers/sc456.img")
+        );
         let local = Track {
             source: TrackSource::Local(PathBuf::from("/tmp/a.mp3")),
-            cover_art: Some(Arc::from(&b"x"[..])),
-            ..yt
+            ..yt.clone()
         };
-        assert!(cover_cache_path(&local).is_none());
+        assert!(cover_cache_path_in(&base, &local).is_none());
+
+        let covers = base.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        std::fs::write(covers.join("sc456.jpg"), b"jpg").unwrap();
+        assert_eq!(
+            cover_cache_path_in(&base, &sc).unwrap(),
+            covers.join("sc456.jpg")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cached_cover_is_decoded_and_resized_to_128() {
+        let base = std::env::temp_dir().join(format!(
+            "nmb-covers-decode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let track = online_track(TrackSource::YouTube("vid777".to_owned()));
+        let path = cover_cache_path_in(&base, &track).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let source = image::RgbaImage::from_pixel(4, 2, image::Rgba([10, 20, 30, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(source)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, bytes.into_inner()).unwrap();
+
+        let decoded = load_cover_image(&base, &track).unwrap();
+        assert_eq!(decoded.size, [128, 128]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

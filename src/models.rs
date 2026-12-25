@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{self, Language};
+
 /// Источник аудиодорожки.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackSource {
@@ -46,29 +48,43 @@ pub enum Tab {
 }
 
 impl Tab {
-    /// Заголовок вкладки в центральной области.
+    /// Заголовок вкладки на английском (для совместимости).
+    #[allow(dead_code)]
     pub fn title(self) -> &'static str {
+        self.title_for(Language::En)
+    }
+
+    /// Локализованный заголовок вкладки.
+    pub fn title_for(self, lang: Language) -> &'static str {
+        let t = i18n::tr(lang);
         match self {
-            Tab::Library => "Библиотека",
-            Tab::YouTube => "YouTube",
-            Tab::SoundCloud => "SoundCloud",
-            Tab::Queue => "Очередь",
-            Tab::Playlists => "Плейлисты",
-            Tab::History => "История",
-            Tab::Settings => "Настройки",
+            Tab::Library => t.tab_local,
+            Tab::YouTube => t.tab_youtube,
+            Tab::SoundCloud => t.tab_soundcloud,
+            Tab::Queue => t.tab_queue,
+            Tab::Playlists => t.tab_playlists,
+            Tab::History => t.tab_history,
+            Tab::Settings => t.tab_settings,
         }
     }
 
-    /// Подсказка в строке поиска для текущей вкладки.
+    /// Подсказка поиска на английском (для совместимости).
+    #[allow(dead_code)]
     pub fn search_hint(self) -> &'static str {
+        self.search_hint_for(Language::En)
+    }
+
+    /// Локализованная подсказка в строке поиска.
+    pub fn search_hint_for(self, lang: Language) -> &'static str {
+        let t = i18n::tr(lang);
         match self {
-            Tab::Library => "Поиск в библиотеке…",
-            Tab::YouTube => "Вставьте ссылку на YouTube…",
-            Tab::SoundCloud => "Поиск в SoundCloud…",
-            Tab::Queue => "Поиск в очереди…",
-            Tab::Playlists => "Название нового плейлиста…",
-            Tab::History => "Поиск в истории…",
-            Tab::Settings => "Настройки",
+            Tab::Library => t.search_local,
+            Tab::YouTube => t.search_youtube,
+            Tab::SoundCloud => t.search_soundcloud,
+            Tab::Queue => t.search_queue,
+            Tab::Playlists => t.search_playlists,
+            Tab::History => t.search_history,
+            Tab::Settings => t.search_settings,
         }
     }
 }
