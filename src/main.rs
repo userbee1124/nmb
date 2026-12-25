@@ -1,7 +1,11 @@
 mod app;
 mod audio;
+mod config;
 mod models;
+mod soundcloud;
+mod storage;
 mod theme;
+mod youtube;
 
 use app::MusicApp;
 use eframe::egui;

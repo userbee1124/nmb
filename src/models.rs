@@ -1,24 +1,30 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 /// Источник аудиодорожки.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackSource {
     /// Локальный файл на диске.
     Local(PathBuf),
     /// YouTube-трек (ссылка или идентификатор видео).
     #[allow(dead_code)]
     YouTube(String),
+    /// SoundCloud-трек: идентификатор и исходная ссылка.
+    SoundCloud { id: String, url: String },
 }
 
 /// Одна музыкальная композиция.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub title: String,
     pub artist: String,
     pub duration_secs: u32,
     pub source: TrackSource,
     /// Байты обложки (JPEG/PNG/…), извлечённые из тегов файла.
+    /// В JSON не сохраняются и при загрузке восстанавливаются пустыми.
+    #[serde(skip)]
     pub cover_art: Option<Arc<[u8]>>,
 }
 
@@ -28,7 +34,10 @@ pub enum Tab {
     #[default]
     Library,
     YouTube,
+    SoundCloud,
     Queue,
+    Playlists,
+    History,
 }
 
 impl Tab {
@@ -37,7 +46,10 @@ impl Tab {
         match self {
             Tab::Library => "Библиотека",
             Tab::YouTube => "YouTube",
+            Tab::SoundCloud => "SoundCloud",
             Tab::Queue => "Очередь",
+            Tab::Playlists => "Плейлисты",
+            Tab::History => "История",
         }
     }
 
@@ -46,7 +58,10 @@ impl Tab {
         match self {
             Tab::Library => "Поиск в библиотеке…",
             Tab::YouTube => "Вставьте ссылку на YouTube…",
+            Tab::SoundCloud => "Поиск в SoundCloud…",
             Tab::Queue => "Поиск в очереди…",
+            Tab::Playlists => "Название нового плейлиста…",
+            Tab::History => "Поиск в истории…",
         }
     }
 }
@@ -63,6 +78,10 @@ pub struct PlayerState {
     pub volume: f32,
     pub active_tab: Tab,
     pub playlist: Vec<Track>,
+    /// Включать случайный выбор следующего трека.
+    pub shuffle: bool,
+    /// Повторять текущий трек после окончания.
+    pub repeat_one: bool,
 }
 
 impl Default for PlayerState {
@@ -74,6 +93,8 @@ impl Default for PlayerState {
             volume: 0.7,
             active_tab: Tab::Library,
             playlist: Vec::new(),
+            shuffle: false,
+            repeat_one: false,
         }
     }
 }
