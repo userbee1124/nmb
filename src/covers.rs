@@ -178,6 +178,28 @@ pub fn load_cover_image(cache_dir: &Path, track: &Track) -> Option<ColorImage> {
     decode_cover_image(&bytes)
 }
 
+/// Загружает и декодирует только уже доступную локально обложку: тег локального
+/// файла или существующий файл в `{cache_dir}/covers/` (без сетевых запросов).
+pub fn load_cached_cover_image(cache_dir: &Path, track: &Track) -> Option<ColorImage> {
+    match &track.source {
+        TrackSource::Local(path) => {
+            let bytes = load_local_cover(path)?;
+            decode_cover_image(&bytes)
+        }
+        TrackSource::YouTube(_) | TrackSource::SoundCloud { .. } => {
+            let cache_path = cover_cache_path_in(cache_dir, track)?;
+            if !cache_path.is_file() {
+                return None;
+            }
+            let bytes = std::fs::read(cache_path).ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            decode_cover_image(&bytes)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

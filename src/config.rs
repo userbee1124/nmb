@@ -12,6 +12,10 @@ fn default_volume() -> f32 {
     0.7
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_max_cache_mb() -> u64 {
     std::env::var("NMB_YOUTUBE_CACHE_MAX_MB")
         .ok()
@@ -39,7 +43,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub theme: Theme,
     #[serde(default)]
+    pub custom_themes: Vec<Theme>,
+    #[serde(default)]
     pub language: Language,
+    #[serde(default = "default_true")]
+    pub media_keys_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -53,7 +61,9 @@ impl Default for AppConfig {
             cookies_file: None,
             max_cache_mb: default_max_cache_mb(),
             theme: Theme::default(),
+            custom_themes: Vec::new(),
             language: Language::default(),
+            media_keys_enabled: true,
         }
     }
 }
@@ -76,5 +86,20 @@ impl AppConfig {
         std::env::var_os("NMB_SOUNDCLOUD_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| self.cache_dir())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_defaults_media_keys_enabled_true() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.media_keys_enabled);
+
+        let disabled: AppConfig =
+            serde_json::from_str(r#"{"media_keys_enabled":false}"#).unwrap();
+        assert!(!disabled.media_keys_enabled);
     }
 }

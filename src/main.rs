@@ -4,6 +4,7 @@ mod cache;
 mod config;
 mod covers;
 mod i18n;
+mod media_keys;
 mod models;
 mod soundcloud;
 mod storage;
