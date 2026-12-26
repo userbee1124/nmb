@@ -1,7 +1,5 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui::ColorImage;
 
@@ -15,67 +13,6 @@ pub const PLAYLIST_COVER_SIZE: u32 = 160;
 
 /// Полноразмерная обложка для экрана Now Playing и страницы артиста.
 pub const COVER_FULL_SIZE: u32 = 512;
-
-/// Максимум декодированных обложек, держим их в памяти (LRU-подобный сброс).
-const MEMORY_COVER_LIMIT: usize = 256;
-
-fn memory_cache() -> &'static Mutex<HashMap<String, Arc<ColorImage>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<ColorImage>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Ключ обложки в памяти: источник + URL + запрошенный размер.
-pub fn cover_memory_key(track: &Track, size: u32) -> String {
-    let source_id = match &track.source {
-        TrackSource::Local(path) => format!("local:{}", path.display()),
-        TrackSource::YouTube(id) => format!("yt:{id}"),
-        TrackSource::SoundCloud { id, .. } => format!("sc:{id}"),
-    };
-    format!(
-        "{source_id}|{}|{size}",
-        track.cover_url.as_deref().unwrap_or_default()
-    )
-}
-
-fn source_prefix(track: &Track) -> String {
-    match &track.source {
-        TrackSource::Local(path) => format!("local:{}|", path.display()),
-        TrackSource::YouTube(id) => format!("yt:{id}|"),
-        TrackSource::SoundCloud { id, .. } => format!("sc:{id}|"),
-    }
-}
-
-/// Возвращает уже декодированную обложку из памяти (без диска/сети).
-pub fn memory_cover(track: &Track, size: u32) -> Option<ColorImage> {
-    let key = cover_memory_key(track, size);
-    let cache = memory_cache().lock().ok()?;
-    cache.get(&key).map(|image| (**image).clone())
-}
-
-fn store_memory_cover(track: &Track, size: u32, image: ColorImage) {
-    let key = cover_memory_key(track, size);
-    if let Ok(mut cache) = memory_cache().lock() {
-        if cache.len() >= MEMORY_COVER_LIMIT {
-            cache.clear();
-        }
-        cache.insert(key, Arc::new(image));
-    }
-}
-
-/// Удаляет обложки конкретного трека из памяти (любые размеры).
-pub fn forget_cover(track: &Track) {
-    let prefix = source_prefix(track);
-    if let Ok(mut cache) = memory_cache().lock() {
-        cache.retain(|key, _| !key.starts_with(&prefix));
-    }
-}
-
-/// Полностью очищает кэш декодированных обложек в памяти.
-pub fn clear_memory_covers() {
-    if let Ok(mut cache) = memory_cache().lock() {
-        cache.clear();
-    }
-}
 
 /// Извлекает первую картинку из тегов локального файла через lofty.
 /// Вызывается лениво и только в фоновом потоке при запуске трека.
@@ -272,17 +209,13 @@ fn decode_cover_image_to(bytes: &[u8], size: u32) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(dimensions, rgba.as_raw()))
 }
 
-/// Полный путь фоновой загрузки обложки: проверить память, затем получить байты
-/// (lofty / диск / HTTP с таймаутом), декодировать и запомнить в памяти.
+/// Полный путь фоновой загрузки обложки: получить байты (lofty / диск / HTTP
+/// с таймаутом) и декодировать. Готовое изображение сразу уходит в GPU-текстуру,
+/// поэтому сырые/декодированные буферы в памяти не удерживаются.
 pub fn load_cover_image_sized(cache_dir: &Path, track: &Track, size: u32) -> Option<ColorImage> {
     let size = size.max(1);
-    if let Some(cached) = memory_cover(track, size) {
-        return Some(cached);
-    }
     let bytes = load_cover_bytes_for_size(cache_dir, track, size)?;
-    let image = decode_cover_image_to(&bytes, size)?;
-    store_memory_cover(track, size, image.clone());
-    Some(image)
+    decode_cover_image_to(&bytes, size)
 }
 
 /// Как `load_cover_image_sized`, но размер по умолчанию — превью списков.
@@ -293,10 +226,8 @@ pub fn load_cover_image(cache_dir: &Path, track: &Track) -> Option<ColorImage> {
 
 /// Загружает и декодирует только уже доступную локально обложку: тег локального
 /// файла или существующий файл в `{cache_dir}/covers/` (без сетевых запросов).
+#[allow(dead_code)]
 pub fn load_cached_cover_image(cache_dir: &Path, track: &Track) -> Option<ColorImage> {
-    if let Some(cached) = memory_cover(track, COVER_THUMB_SIZE) {
-        return Some(cached);
-    }
     let bytes = match &track.source {
         TrackSource::Local(path) => load_local_cover(path)?,
         TrackSource::YouTube(_) | TrackSource::SoundCloud { .. } => {
@@ -311,14 +242,11 @@ pub fn load_cached_cover_image(cache_dir: &Path, track: &Track) -> Option<ColorI
             bytes
         }
     };
-    let image = decode_cover_image_to(&bytes, COVER_THUMB_SIZE)?;
-    store_memory_cover(track, COVER_THUMB_SIZE, image.clone());
-    Some(image)
+    decode_cover_image_to(&bytes, COVER_THUMB_SIZE)
 }
 
-/// Полностью удаляет файлы обложек трека (превью и полноразмерную) и память.
+/// Полностью удаляет файлы обложек трека (превью и полноразмерную).
 pub fn remove_cover_for_track(cache_dir: &Path, track: &Track) {
-    forget_cover(track);
     if let Some(base) = cover_cache_path_in(cache_dir, track) {
         let _ = std::fs::remove_file(&base);
     }
@@ -398,10 +326,9 @@ mod tests {
 
         let decoded = load_cover_image(&base, &track).unwrap();
         assert_eq!(decoded.size, [128, 128]);
-        // Второй вызов должен обслуживаться из памяти.
+        // Повторный вызов читает уже сохранённое на диске превью.
         let again = load_cover_image(&base, &track).unwrap();
         assert_eq!(again.size, [128, 128]);
-        forget_cover(&track);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -15,6 +15,8 @@ pub struct AudioStatus {
     natural_finish_count: AtomicU64,
     natural_finish_seq: AtomicU64,
     playback_seq: AtomicU64,
+    /// Последняя известная позиция (f32 bits) — заменяет спам Position-событий.
+    position_bits: std::sync::atomic::AtomicU32,
 }
 
 impl AudioStatus {
@@ -31,6 +33,16 @@ impl AudioStatus {
     /// Текущий номер обработанной команды воспроизведения.
     pub fn playback_seq(&self) -> u64 {
         self.playback_seq.load(Ordering::Acquire)
+    }
+
+    /// Последняя позиция воспроизведения в секундах.
+    pub fn latest_position(&self) -> f32 {
+        f32::from_bits(self.position_bits.load(Ordering::Relaxed))
+    }
+
+    fn store_position(&self, position: f32) {
+        self.position_bits
+            .store(position.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -246,7 +258,7 @@ impl AudioState {
 
     fn play(&mut self, path: PathBuf, events: &Sender<AudioEvent>) {
         self.stop_sink();
-        self.current_path = Some(path.clone());
+        self.current_path = None;
         self.current_duration = None;
         self.position_offset = 0.0;
         self.position_anchor = None;
@@ -254,6 +266,7 @@ impl AudioState {
 
         match self.make_sink(&path, 0.0) {
             Ok((new_sink, duration)) => {
+                self.current_path = Some(path);
                 self.sink = Some(new_sink);
                 self.current_duration = duration;
                 self.position_anchor = Some(Instant::now());
@@ -384,7 +397,9 @@ impl AudioState {
         }
 
         let position = self.current_position();
-        let _ = events.send(AudioEvent::Position(position));
+        // Не отправляем Position-событие каждый тик: при скрытом окне очередь
+        // событий разрасталась. UI читает последнюю позицию из AudioStatus.
+        status.store_position(position);
 
         let finished = self
             .sink
@@ -452,6 +467,7 @@ fn run_engine(
         }
 
         // 2. Периодически сообщаем позицию и ловим окончание трека.
+        status.store_position(state.current_position());
         state.tick(&events, &status, playback_seq);
 
         thread::sleep(Duration::from_millis(100));

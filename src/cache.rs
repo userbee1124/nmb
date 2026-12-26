@@ -77,7 +77,7 @@ pub fn clear_all_cache(
         if !subdir.exists() {
             continue;
         }
-        let mut files = Vec::new();
+        // Удаляем по мере обхода, не собирая все пути в память.
         for entry in WalkDir::new(&subdir) {
             let entry = entry.map_err(|err| {
                 format!(
@@ -85,12 +85,10 @@ pub fn clear_all_cache(
                     subdir.display()
                 )
             })?;
-            if entry.file_type().is_file() {
-                files.push(entry.into_path());
+            if !entry.file_type().is_file() {
+                continue;
             }
-        }
-
-        for path in files {
+            let path = entry.into_path();
             if exclude_audio.is_some_and(|excluded| same_path(&path, excluded)) {
                 continue;
             }

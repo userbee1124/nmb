@@ -1,4 +1,4 @@
-use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -24,6 +24,17 @@ use crate::soundcloud;
 use crate::storage::{self, Playlist};
 use crate::theme::Theme;
 use crate::youtube;
+
+/// Максимум текстур обложек в LRU/FIFO-кэше (списки, карточки, аватары).
+const MAX_ART_TEXTURES: usize = 160;
+/// Максимум новых запросов обложек, ставящихся в очередь за один кадр.
+const MAX_ART_REQUESTS_PER_FRAME: usize = 8;
+/// Максимум закэшированных онлайн-профилей артистов.
+const MAX_ARTIST_ONLINE_CACHE: usize = 24;
+/// Максимум закэшированных текстов песен.
+const MAX_LYRICS_CACHE: usize = 64;
+/// Максимум результатов одного онлайн-поиска.
+const MAX_SEARCH_RESULTS: usize = 30;
 
 /// Список треков, из которого пользователь запустил воспроизведение.
 #[derive(Clone, Copy)]
@@ -147,6 +158,8 @@ pub struct MusicApp {
     player: PlayerState,
     /// Запомненная громкость для переключения Mute.
     muted_volume: f32,
+    /// Включён ли краткий perf-лог (переменная окружения `NMB_DEBUG_PERF`).
+    debug_perf: bool,
     /// Поисковый запрос вкладки «Библиотека».
     search_query: String,
     /// Категория поиска в библиотеке (All/Tracks/Artists/Playlists).
@@ -163,6 +176,8 @@ pub struct MusicApp {
     active_input_tab: Option<Tab>,
     /// Аудио-движок, работающий в отдельном потоке.
     audio: AudioEngine,
+    /// Актуальная позиция/статус аудио-потока (для прогресса без спама событий).
+    audio_status: Arc<AudioStatus>,
     /// Последняя ошибка аудио/сканирования для отображения в баннере.
     error: Option<String>,
     /// Есть ли активный поток в аудио-движке для текущего трека.
@@ -179,8 +194,12 @@ pub struct MusicApp {
     cover_rx: Receiver<(u64, Option<ColorImage>)>,
     /// Кэш текстур обложек для списков/артиста: ключ (трек + размер) -> текстура.
     art_cache: HashMap<String, Option<TextureHandle>>,
+    /// Порядок вставки ключей для ограничения размера `art_cache`.
+    art_cache_lru: VecDeque<String>,
     /// Ключи обложек, уже поставленных в очередь фоновой загрузки.
     art_pending: HashSet<String>,
+    /// Сколько новых запросов обложек уже поставлено в очередь в этом кадре.
+    art_requests_this_frame: usize,
     /// Очередь запросов одного фонового потока загрузки обложек.
     art_req_tx: Sender<(String, PathBuf, Track, u32)>,
     /// Результаты фоновой загрузки обложек: ключ -> изображение.
@@ -219,8 +238,8 @@ pub struct MusicApp {
     playlist_playback_id: Option<String>,
     /// Текущее значение поля переименования открытого плейлиста.
     playlist_rename_input: Option<String>,
-    /// Кэш текстур обложек карточек/шапок плейлистов: id -> (ключ трека, текстура).
-    playlist_cover_cache: HashMap<String, (String, Option<TextureHandle>)>,
+    /// Момент клика по карточке плейлиста для замера времени открытия.
+    playlist_open_started: Option<Instant>,
     playlist_name_input: String,
     playlist_add_track: Option<Track>,
     playlist_status: Option<String>,
@@ -238,6 +257,8 @@ pub struct MusicApp {
     lyrics_visible: bool,
     /// Кэш текстов песен: ключ трека -> текст (None — не найден).
     lyrics_cache: HashMap<String, Option<String>>,
+    /// Порядок вставки ключей кэша текстов для ограничения размера.
+    lyrics_cache_order: VecDeque<String>,
     /// Ключ трека, для которого текст сейчас загружается в фоне.
     lyrics_loading_key: Option<String>,
     lyrics_tx: Sender<(String, Option<String>)>,
@@ -274,6 +295,7 @@ pub struct MusicApp {
 
     // --- Онлайн-данные артиста ---
     artist_online_cache: HashMap<String, ArtistOnlineData>,
+    artist_online_order: VecDeque<String>,
     artist_online_pending: HashSet<String>,
     artist_online_error: Option<String>,
     artist_online_tx: Sender<(String, Result<ArtistOnlineData, String>)>,
@@ -331,15 +353,17 @@ impl MusicApp {
 
         let audio = spawn_audio_engine();
         let _ = audio.send(AudioCommand::SetVolume(config.volume));
+        let audio_status = audio.status();
         let playback_shared = Arc::new(Mutex::new(PlaybackShared::default()));
         let (auto_advance_tx, auto_advance_rx) = mpsc::channel();
         spawn_playback_watcher(
             Arc::clone(&playback_shared),
-            audio.status(),
+            Arc::clone(&audio_status),
             audio.command_sender(),
             auto_advance_tx,
             ctx.clone(),
         );
+        let debug_perf = std::env::var_os("NMB_DEBUG_PERF").is_some_and(|value| !value.is_empty());
 
         let mut player = PlayerState::default();
         player.volume = config.volume;
@@ -392,8 +416,10 @@ impl MusicApp {
         Self {
             theme,
             audio,
+            audio_status,
             player,
             muted_volume,
+            debug_perf,
             search_query: String::new(),
             search_category: SearchCategory::All,
             queue_query: String::new(),
@@ -411,7 +437,9 @@ impl MusicApp {
             cover_tx,
             cover_rx,
             art_cache: HashMap::new(),
+            art_cache_lru: VecDeque::new(),
             art_pending: HashSet::new(),
+            art_requests_this_frame: 0,
             art_req_tx,
             art_res_rx,
             seeking: false,
@@ -431,6 +459,7 @@ impl MusicApp {
             selected_playlist_id: None,
             playlist_playback_id: None,
             playlist_rename_input: None,
+            playlist_open_started: None,
             active_artist: None,
             now_playing_open: false,
             artist_status: None,
@@ -438,15 +467,16 @@ impl MusicApp {
             lyrics_copy_notice: None,
             lyrics_visible: false,
             lyrics_cache: HashMap::new(),
+            lyrics_cache_order: VecDeque::new(),
             lyrics_loading_key: None,
             lyrics_tx,
             lyrics_rx,
             artist_online_cache: HashMap::new(),
+            artist_online_order: VecDeque::new(),
             artist_online_pending: HashSet::new(),
             artist_online_error: None,
             artist_online_tx,
             artist_online_rx,
-            playlist_cover_cache: HashMap::new(),
             playlist_name_input: String::new(),
             playlist_add_track: None,
             playlist_status: None,
@@ -601,11 +631,52 @@ impl MusicApp {
         if let Some(texture) = self.art_cache.get(&key) {
             return texture.clone();
         }
-        if self.art_pending.insert(key.clone()) {
-            let cache_dir = self.config.cache_dir();
-            let _ = self.art_req_tx.send((key, cache_dir, track.clone(), size));
+        if self.art_pending.contains(&key) {
+            return None;
         }
+        if self.art_requests_this_frame >= MAX_ART_REQUESTS_PER_FRAME {
+            return None;
+        }
+        self.art_requests_this_frame += 1;
+        self.art_pending.insert(key.clone());
+        let cache_dir = self.config.cache_dir();
+        let _ = self.art_req_tx.send((key, cache_dir, track.clone(), size));
         None
+    }
+
+    /// Обложка первого трека плейлиста по индексу (асинхронно, компактное превью).
+    fn playlist_cover_texture(
+        &mut self,
+        playlist_index: usize,
+        size: u32,
+    ) -> Option<TextureHandle> {
+        let Some(playlist) = self.playlists.get(playlist_index) else {
+            return None;
+        };
+        let Some(track) = playlist.tracks.first() else {
+            return None;
+        };
+        let key = art_key_for(track, size);
+        if let Some(texture) = self.art_cache.get(&key) {
+            return texture.clone();
+        }
+        if self.art_pending.contains(&key) {
+            return None;
+        }
+        if self.art_requests_this_frame >= MAX_ART_REQUESTS_PER_FRAME {
+            return None;
+        }
+        self.art_requests_this_frame += 1;
+        let cache_dir = self.config.cache_dir();
+        self.art_pending.insert(key.clone());
+        let _ = self.art_req_tx.send((key, cache_dir, track.clone(), size));
+        None
+    }
+
+    /// Очищает кэш GPU-текстур обложек (сбрасывает и LRU-порядок).
+    fn clear_art_cache(&mut self) {
+        self.art_cache.clear();
+        self.art_cache_lru.clear();
     }
 
     /// Забирает готовые обложки из фонового потока и обновляет текстуры.
@@ -624,14 +695,29 @@ impl MusicApp {
             if texture.is_some() {
                 self.media_metadata_dirty = true;
             }
+            if !self.art_cache.contains_key(&key) {
+                self.art_cache_lru.push_back(key.clone());
+            }
             self.art_cache.insert(key, texture);
-        }
-        if self.art_cache.len() > 600 {
-            self.art_cache.clear();
+            while self.art_cache.len() > MAX_ART_TEXTURES {
+                let Some(old) = self.art_cache_lru.pop_front() else {
+                    break;
+                };
+                self.art_cache.remove(&old);
+            }
         }
         if received {
             ctx.request_repaint();
         }
+    }
+
+    /// Текущее число закэшированных GPU-текстур (для perf-лога).
+    fn cached_texture_count(&self) -> usize {
+        self.art_cache
+            .values()
+            .filter(|texture| texture.is_some())
+            .count()
+            + usize::from(self.current_cover.is_some())
     }
 
     /// Ставит в очередь фоновое получение текста для текущего трека.
@@ -666,7 +752,16 @@ impl MusicApp {
             if self.lyrics_loading_key.as_deref() == Some(key.as_str()) {
                 self.lyrics_loading_key = None;
             }
+            if !self.lyrics_cache.contains_key(&key) {
+                self.lyrics_cache_order.push_back(key.clone());
+            }
             self.lyrics_cache.insert(key, result);
+            while self.lyrics_cache.len() > MAX_LYRICS_CACHE {
+                let Some(old) = self.lyrics_cache_order.pop_front() else {
+                    break;
+                };
+                self.lyrics_cache.remove(&old);
+            }
         }
         if received {
             ctx.request_repaint();
@@ -876,8 +971,7 @@ impl MusicApp {
         match cache::remove_track_from_cache(&base, track, playing) {
             Ok(removed) => {
                 covers::remove_cover_for_track(&base, track);
-                self.art_cache.clear();
-                self.playlist_cover_cache.clear();
+                self.clear_art_cache();
                 self.refresh_cache_stats();
                 if removed {
                     t.status_track_removed_from_cache.to_owned()
@@ -906,9 +1000,7 @@ impl MusicApp {
         let exclude = self.current_audio_path.as_deref();
         match cache::clear_all_cache(&base, exclude) {
             Ok((files, bytes)) => {
-                covers::clear_memory_covers();
-                self.art_cache.clear();
-                self.playlist_cover_cache.clear();
+                self.clear_art_cache();
                 self.refresh_cache_stats();
                 self.cache_action_status = Some(
                     t.status_cache_cleared
@@ -992,7 +1084,16 @@ impl MusicApp {
             self.artist_online_pending.remove(&key);
             match result {
                 Ok(data) => {
+                    if !self.artist_online_cache.contains_key(&key) {
+                        self.artist_online_order.push_back(key.clone());
+                    }
                     self.artist_online_cache.insert(key, data);
+                    while self.artist_online_cache.len() > MAX_ARTIST_ONLINE_CACHE {
+                        let Some(old) = self.artist_online_order.pop_front() else {
+                            break;
+                        };
+                        self.artist_online_cache.remove(&old);
+                    }
                     self.artist_online_error = None;
                 }
                 Err(message) => {
@@ -1016,6 +1117,7 @@ impl MusicApp {
     fn retry_artist_online(&mut self, artist: &str, ctx: &egui::Context) {
         let key = normalize_artist_token(artist);
         self.artist_online_cache.remove(&key);
+        self.artist_online_order.retain(|item| item != &key);
         self.artist_online_pending.remove(&key);
         self.artist_online_error = None;
         self.ensure_artist_online(artist, ctx);
@@ -1056,35 +1158,6 @@ impl MusicApp {
             .find(|playlist| playlist.id == id)
             .map(|playlist| playlist.tracks.clone())
             .unwrap_or_default()
-    }
-
-    /// Возвращает текстуру обложки первого трека плейлиста, если она уже
-    /// доступна локально (тег локального файла или файл в кэше обложек).
-    fn ensure_playlist_cover(
-        &mut self,
-        ctx: &egui::Context,
-        playlist_id: &str,
-        first_track: Option<&Track>,
-    ) -> Option<TextureHandle> {
-        let key = first_track.map(track_cover_key).unwrap_or_default();
-        if let Some((cached_key, texture)) = self.playlist_cover_cache.get(playlist_id) {
-            if cached_key == &key {
-                return texture.clone();
-            }
-        }
-        let cache_dir = self.config.cache_dir();
-        let image = first_track
-            .and_then(|track| covers::load_cached_cover_image(&cache_dir, track));
-        let texture = image.map(|image| {
-            ctx.load_texture(
-                format!("playlist_cover_{playlist_id}"),
-                image,
-                TextureOptions::LINEAR,
-            )
-        });
-        self.playlist_cover_cache
-            .insert(playlist_id.to_owned(), (key, texture.clone()));
-        texture
     }
 
     /// Запускает плейлист с первого трека (или в перемешанном порядке) и
@@ -1275,29 +1348,29 @@ impl MusicApp {
         tab_tag.hash(&mut hasher);
         self.queue.len().hash(&mut hasher);
         if let Some(first) = self.queue.first() {
-            track_cover_key(first).hash(&mut hasher);
+            hash_track_identity(first, &mut hasher);
         }
         if let Some(last) = self.queue.last() {
-            track_cover_key(last).hash(&mut hasher);
+            hash_track_identity(last, &mut hasher);
         }
         self.local_tracks.len().hash(&mut hasher);
         self.yt_results.len().hash(&mut hasher);
         if let Some(first) = self.yt_results.first() {
-            track_cover_key(first).hash(&mut hasher);
+            hash_track_identity(first, &mut hasher);
         }
         if let Some(last) = self.yt_results.last() {
-            track_cover_key(last).hash(&mut hasher);
+            hash_track_identity(last, &mut hasher);
         }
         self.sc_results.len().hash(&mut hasher);
         if let Some(first) = self.sc_results.first() {
-            track_cover_key(first).hash(&mut hasher);
+            hash_track_identity(first, &mut hasher);
         }
         if let Some(last) = self.sc_results.last() {
-            track_cover_key(last).hash(&mut hasher);
+            hash_track_identity(last, &mut hasher);
         }
         self.history.len().hash(&mut hasher);
         if let Some(last) = self.history.last() {
-            track_cover_key(last).hash(&mut hasher);
+            hash_track_identity(last, &mut hasher);
         }
         self.playlist_playback_id.hash(&mut hasher);
         self.playlists.len().hash(&mut hasher);
@@ -1307,15 +1380,18 @@ impl MusicApp {
         }
         if let Some(id) = self.playlist_playback_id.as_deref() {
             if let Some(playlist) = self.playlists.iter().find(|p| p.id == id) {
-                for track in &playlist.tracks {
-                    track_cover_key(track).hash(&mut hasher);
+                if let Some(first) = playlist.tracks.first() {
+                    hash_track_identity(first, &mut hasher);
+                }
+                if let Some(last) = playlist.tracks.last() {
+                    hash_track_identity(last, &mut hasher);
                 }
             }
         }
         self.player.playlist.len().hash(&mut hasher);
         self.player.current_track.hash(&mut hasher);
         if let Some(track) = self.current_track() {
-            track_cover_key(track).hash(&mut hasher);
+            hash_track_identity(track, &mut hasher);
         }
         hasher.finish()
     }
@@ -1574,7 +1650,8 @@ impl MusicApp {
             }
             self.is_searching = false;
             match result {
-                Ok(tracks) => {
+                Ok(mut tracks) => {
+                    tracks.truncate(MAX_SEARCH_RESULTS);
                     let count = tracks.len();
                     self.yt_results = tracks;
                     self.yt_status = Some(
@@ -1595,7 +1672,10 @@ impl MusicApp {
             }
             self.is_loading_related = false;
             match result {
-                Ok(tracks) => self.yt_related = tracks,
+                Ok(mut tracks) => {
+                    tracks.truncate(MAX_SEARCH_RESULTS);
+                    self.yt_related = tracks;
+                }
                 Err(_) => self.yt_related.clear(),
             }
         }
@@ -1657,7 +1737,8 @@ impl MusicApp {
             }
             self.sc_searching = false;
             match result {
-                Ok(tracks) => {
+                Ok(mut tracks) => {
+                    tracks.truncate(MAX_SEARCH_RESULTS);
                     let count = tracks.len();
                     self.sc_results = tracks;
                     self.sc_status = Some(
@@ -1866,6 +1947,27 @@ impl MusicApp {
                 }
             }
         }
+    }
+
+    /// Подтягивает актуальную позицию из аудио-потока (без Position-событий).
+    fn sync_position_from_audio_status(&mut self) {
+        if !self.player.is_playing || self.seeking {
+            return;
+        }
+        let duration = self
+            .current_track()
+            .map(|track| track.duration_secs)
+            .unwrap_or(0);
+        let position = self.audio_status.latest_position();
+        if !position.is_finite() {
+            return;
+        }
+        let position = if duration > 0 {
+            position.clamp(0.0, duration as f32)
+        } else {
+            position.max(0.0)
+        };
+        self.player.position_secs = position;
     }
 
     /// Обрабатывает команды системных медиа-кнопок (MPRIS).
@@ -2992,14 +3094,13 @@ impl MusicApp {
 
         let mut artist_cover = None;
         if let Some(track) = playable_tracks.first() {
-            artist_cover = self.ensure_art_loaded(track, covers::PLAYLIST_COVER_SIZE);
+            artist_cover = self.ensure_art_loaded(track, covers::COVER_THUMB_SIZE);
         }
         let mut online_covers: Vec<Option<TextureHandle>> =
             Vec::with_capacity(filtered_online.len());
         for entry in &filtered_online {
-            online_covers.push(
-                self.ensure_art_loaded(&entry.track, covers::PLAYLIST_COVER_SIZE),
-            );
+            online_covers
+                .push(self.ensure_art_loaded(&entry.track, covers::COVER_THUMB_SIZE));
         }
 
         let total_secs: u64 = playable_tracks
@@ -3566,6 +3667,7 @@ impl MusicApp {
             self.switch_tab(Tab::Playlists);
             self.selected_playlist_id = Some(playlist_id);
             self.playlist_rename_input = None;
+            self.playlist_open_started = Some(Instant::now());
             return;
         }
         if let Some(index) = actions.remove_from_cache {
@@ -4499,17 +4601,32 @@ impl MusicApp {
     }
 
     fn playlists_tab_ui(&mut self, ui: &mut egui::Ui) {
-        let selected = self
+        let selected_index = self
             .selected_playlist_id
             .as_deref()
-            .and_then(|id| {
-                self.playlists
-                    .iter()
-                    .find(|playlist| playlist.id == id)
-                    .cloned()
-            });
-        if let Some(playlist) = selected {
-            self.playlist_detail_ui(ui, playlist);
+            .and_then(|id| self.playlists.iter().position(|playlist| playlist.id == id));
+        if let Some(index) = selected_index {
+            let open_started = self.playlist_open_started.take();
+            let frame_start = Instant::now();
+            self.playlist_detail_ui(ui, index);
+            if self.debug_perf {
+                if let Some(started) = open_started {
+                    eprintln!(
+                        "[nmb][perf] open playlist: {:.2} ms, cached textures: {}",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        self.cached_texture_count()
+                    );
+                } else {
+                    let elapsed = frame_start.elapsed();
+                    if elapsed > Duration::from_millis(4) {
+                        eprintln!(
+                            "[nmb][perf] playlist frame: {:.2} ms, cached textures: {}",
+                            elapsed.as_secs_f64() * 1000.0,
+                            self.cached_texture_count()
+                        );
+                    }
+                }
+            }
         } else {
             self.selected_playlist_id = None;
             self.playlist_grid_ui(ui);
@@ -4595,39 +4712,30 @@ impl MusicApp {
             return;
         }
 
-        let cards: Vec<(String, String, usize, Option<Track>)> = self
-            .playlists
-            .iter()
-            .map(|playlist| {
-                (
-                    playlist.id.clone(),
-                    playlist.name.clone(),
-                    playlist.tracks.len(),
-                    playlist.tracks.first().cloned(),
-                )
-            })
-            .collect();
-        let covers: Vec<Option<TextureHandle>> = cards
-            .iter()
-            .map(|(id, _, _, first)| self.ensure_playlist_cover(ui.ctx(), id, first.as_ref()))
-            .collect();
-
         let card_w = 172.0_f32;
         let card_h = 224.0_f32;
         let gap = 14.0_f32;
         let columns = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
-        let mut open_id: Option<String> = None;
+        let row_height = card_h + gap;
+        let total_rows = self.playlists.len().div_ceil(columns);
+        let mut open_index: Option<usize> = None;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_rows(ui, row_height, total_rows, |ui, row_range| {
                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                for (row_index, row) in cards.chunks(columns).enumerate() {
+                for row_index in row_range {
                     ui.horizontal(|ui| {
-                        for (col_index, (id, name, track_count, _first)) in row.iter().enumerate() {
-                            let cover = covers
-                                .get(row_index * columns + col_index)
-                                .and_then(|texture| texture.as_ref());
+                        for col_index in 0..columns {
+                            let index = row_index * columns + col_index;
+                            if index >= self.playlists.len() {
+                                break;
+                            }
+                            let cover = self
+                                .playlist_cover_texture(index, covers::COVER_THUMB_SIZE);
+                            let Some(playlist) = self.playlists.get(index) else {
+                                continue;
+                            };
                             let predicted = egui::Rect::from_min_size(
                                 ui.cursor().min,
                                 egui::vec2(card_w, card_h),
@@ -4638,6 +4746,7 @@ impl MusicApp {
                             } else {
                                 theme.border_stroke()
                             };
+                            let track_count = playlist.tracks.len();
                             let frame_response = Frame::none()
                                 .fill(if hovered { theme.hover() } else { theme.surface })
                                 .stroke(card_stroke)
@@ -4656,7 +4765,7 @@ impl MusicApp {
                                             paint_cover_rect(
                                                 ui,
                                                 cover_rect,
-                                                cover,
+                                                cover.as_ref(),
                                                 &theme,
                                                 "♪",
                                                 34.0,
@@ -4664,7 +4773,7 @@ impl MusicApp {
                                             ui.add_space(4.0);
                                             ui.add(
                                                 Label::new(
-                                                    RichText::new(name)
+                                                    RichText::new(&playlist.name)
                                                         .size(13.5)
                                                         .strong()
                                                         .color(theme.text_primary),
@@ -4688,27 +4797,34 @@ impl MusicApp {
                             let response = ui
                                 .interact(
                                     frame_response.response.rect,
-                                    ui.make_persistent_id(("playlist_card", id.as_str())),
+                                    ui.make_persistent_id(("playlist_card", index)),
                                     Sense::click(),
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand);
                             if response.clicked() {
-                                open_id = Some(id.clone());
+                                open_index = Some(index);
                             }
                         }
                     });
                 }
             });
 
-        if let Some(id) = open_id {
-            self.selected_playlist_id = Some(id);
-            self.playlist_rename_input = None;
-            self.playlist_status = None;
+        if let Some(index) = open_index {
+            if let Some(id) = self.playlists.get(index).map(|playlist| playlist.id.clone()) {
+                self.selected_playlist_id = Some(id);
+                self.playlist_rename_input = None;
+                self.playlist_status = None;
+                self.playlist_open_started = Some(Instant::now());
+            }
         }
     }
 
     /// Полноценный экран открытого плейлиста.
-    fn playlist_detail_ui(&mut self, ui: &mut egui::Ui, playlist: Playlist) {
+    fn playlist_detail_ui(&mut self, ui: &mut egui::Ui, playlist_index: usize) {
+        if playlist_index >= self.playlists.len() {
+            self.selected_playlist_id = None;
+            return;
+        }
         let theme = self.theme.clone();
         let language = self.config.language;
         let t = i18n::tr(language);
@@ -4726,7 +4842,8 @@ impl MusicApp {
         }
         ui.add_space(8.0);
 
-        let cover = self.ensure_playlist_cover(ui.ctx(), &playlist.id, playlist.tracks.first());
+        // Компактное превью шапки грузится асинхронно через фоновый воркер.
+        let cover = self.playlist_cover_texture(playlist_index, covers::COVER_THUMB_SIZE);
         let mut play_all_clicked = false;
         let mut shuffle_clicked = false;
         let mut rename_clicked = false;
@@ -4777,7 +4894,7 @@ impl MusicApp {
                 } else {
                     ui.add(
                         Label::new(
-                            RichText::new(&playlist.name)
+                            RichText::new(&self.playlists[playlist_index].name)
                                 .size(28.0)
                                 .strong()
                                 .color(theme.text_primary),
@@ -4786,9 +4903,10 @@ impl MusicApp {
                     );
                 }
 
-                let count_label = t
-                    .tracks_count
-                    .replace("{count}", &playlist.tracks.len().to_string());
+                let count_label = t.tracks_count.replace(
+                    "{count}",
+                    &self.playlists[playlist_index].tracks.len().to_string(),
+                );
                 ui.add(
                     Label::new(
                         RichText::new(count_label)
@@ -4856,13 +4974,19 @@ impl MusicApp {
             return;
         }
         if play_all_clicked {
-            self.play_playlist_from_start(&playlist.id, false);
+            if let Some(id) = self.playlists.get(playlist_index).map(|p| p.id.clone()) {
+                self.play_playlist_from_start(&id, false);
+            }
         }
         if shuffle_clicked {
-            self.play_playlist_from_start(&playlist.id, true);
+            if let Some(id) = self.playlists.get(playlist_index).map(|p| p.id.clone()) {
+                self.play_playlist_from_start(&id, true);
+            }
         }
         if rename_clicked {
-            self.playlist_rename_input = Some(playlist.name.clone());
+            self.playlist_rename_input = Some(
+                self.playlists[playlist_index].name.clone(),
+            );
         }
         if save_rename {
             let name = rename_input
@@ -4873,11 +4997,7 @@ impl MusicApp {
             if name.is_empty() {
                 self.playlist_status = Some(t.playlist_name_required.to_owned());
             } else {
-                if let Some(current) = self
-                    .playlists
-                    .iter_mut()
-                    .find(|current| current.id == playlist.id)
-                {
+                if let Some(current) = self.playlists.get_mut(playlist_index) {
                     current.name = name;
                 }
                 self.playlist_rename_input = None;
@@ -4889,14 +5009,15 @@ impl MusicApp {
             self.playlist_rename_input = None;
         }
         if delete_clicked {
-            self.playlists.retain(|current| current.id != playlist.id);
-            if self.playlist_playback_id.as_deref() == Some(playlist.id.as_str()) {
-                self.playlist_playback_id = None;
+            if playlist_index < self.playlists.len() {
+                let removed = self.playlists.remove(playlist_index);
+                if self.playlist_playback_id.as_deref() == Some(removed.id.as_str()) {
+                    self.playlist_playback_id = None;
+                }
             }
             self.selected_playlist_id = None;
             self.playlist_rename_input = None;
             self.playlist_status = None;
-            self.playlist_cover_cache.remove(&playlist.id);
             self.save_playlists();
             return;
         }
@@ -4916,7 +5037,8 @@ impl MusicApp {
         ui.separator();
         ui.add_space(8.0);
 
-        if playlist.tracks.is_empty() {
+        let track_count = self.playlists[playlist_index].tracks.len();
+        if track_count == 0 {
             empty_state(ui, t.playlist_empty);
             return;
         }
@@ -4927,16 +5049,16 @@ impl MusicApp {
         let mut actions = PlaylistDetailActions::default();
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            .show_rows(ui, 62.0, track_count, |ui, row_range| {
                 actions = render_playlist_detail_rows(
                     ui,
                     &theme,
                     language,
                     &cache_dir,
-                    &playlist.tracks,
+                    &self.playlists[playlist_index].tracks,
                     current_source.as_ref(),
                     is_playing,
+                    row_range,
                 );
             });
 
@@ -4945,11 +5067,17 @@ impl MusicApp {
             return;
         }
         if let Some(index) = actions.play {
-            self.playlist_playback_id = Some(playlist.id.clone());
+            if let Some(id) = self.playlists.get(playlist_index).map(|p| p.id.clone()) {
+                self.playlist_playback_id = Some(id);
+            }
             self.select_track_from(TrackList::Playlist, index);
             self.playlist_status = None;
         } else if let Some(index) = actions.queue {
-            if let Some(track) = playlist.tracks.get(index).cloned() {
+            if let Some(track) = self
+                .playlists
+                .get(playlist_index)
+                .and_then(|playlist| playlist.tracks.get(index).cloned())
+            {
                 if !self.queue.iter().any(|item| item.source == track.source) {
                     self.queue.push(track);
                 }
@@ -4959,44 +5087,33 @@ impl MusicApp {
             }
         } else if let Some(index) = actions.move_up {
             if index > 0 {
-                if let Some(current) = self
-                    .playlists
-                    .iter_mut()
-                    .find(|current| current.id == playlist.id)
-                {
+                if let Some(current) = self.playlists.get_mut(playlist_index) {
                     current.tracks.swap(index, index - 1);
                 }
-                self.playlist_cover_cache.remove(&playlist.id);
                 self.save_playlists();
             }
         } else if let Some(index) = actions.move_down {
-            if index + 1 < playlist.tracks.len() {
-                if let Some(current) = self
-                    .playlists
-                    .iter_mut()
-                    .find(|current| current.id == playlist.id)
-                {
+            if index + 1 < track_count {
+                if let Some(current) = self.playlists.get_mut(playlist_index) {
                     current.tracks.swap(index, index + 1);
                 }
-                self.playlist_cover_cache.remove(&playlist.id);
                 self.save_playlists();
             }
         } else if let Some(index) = actions.remove_from_cache {
-            if let Some(track) = playlist.tracks.get(index).cloned() {
+            if let Some(track) = self
+                .playlists
+                .get(playlist_index)
+                .and_then(|playlist| playlist.tracks.get(index).cloned())
+            {
                 let status = self.remove_cached_track(&track);
                 self.playlist_status = Some(status);
             }
         } else if let Some(index) = actions.remove {
-            if let Some(current) = self
-                .playlists
-                .iter_mut()
-                .find(|current| current.id == playlist.id)
-            {
+            if let Some(current) = self.playlists.get_mut(playlist_index) {
                 if index < current.tracks.len() {
                     current.tracks.remove(index);
                 }
             }
-            self.playlist_cover_cache.remove(&playlist.id);
             self.save_playlists();
         }
     }
@@ -5835,12 +5952,16 @@ fn render_playlist_detail_rows(
     tracks: &[Track],
     current_source: Option<&TrackSource>,
     _is_playing: bool,
+    visible_range: std::ops::Range<usize>,
 ) -> PlaylistDetailActions {
     let t = i18n::tr(language);
     let mut actions = PlaylistDetailActions::default();
     let len = tracks.len();
 
-    for (index, track) in tracks.iter().enumerate() {
+    for index in visible_range {
+        let Some(track) = tracks.get(index) else {
+            continue;
+        };
         let selected = current_source.is_some_and(|source| source == &track.source);
         let cached = cache::is_track_cached(cache_dir, track);
         let row_fill = if selected {
@@ -6316,6 +6437,7 @@ fn handle_natural_finish(
 
 impl eframe::App for MusicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.art_requests_this_frame = 0;
         let media_keys_were_enabled = self.media_keys.is_enabled();
         self.media_keys
             .sync_enabled(self.config.media_keys_enabled, ctx);
@@ -6324,6 +6446,7 @@ impl eframe::App for MusicApp {
         }
         self.drain_media_commands();
         self.drain_audio_events();
+        self.sync_position_from_audio_status();
         self.drain_auto_advance_events(ctx);
         self.drain_local_scan();
         self.drain_yt_events();
@@ -6411,6 +6534,28 @@ fn track_cover_key(track: &Track) -> String {
             track.cover_url.as_deref().unwrap_or_default()
         ),
     }
+}
+
+/// Хэширует идентичность трека без аллокаций строк (для подписи снимка).
+fn hash_track_identity(track: &Track, hasher: &mut DefaultHasher) {
+    match &track.source {
+        TrackSource::Local(path) => {
+            0_u8.hash(hasher);
+            path.hash(hasher);
+        }
+        TrackSource::YouTube(id) => {
+            1_u8.hash(hasher);
+            id.hash(hasher);
+        }
+        TrackSource::SoundCloud { id, url } => {
+            2_u8.hash(hasher);
+            id.hash(hasher);
+            url.hash(hasher);
+        }
+    }
+    track.title.hash(hasher);
+    track.artist.hash(hasher);
+    track.cover_url.hash(hasher);
 }
 
 /// Читает метаданные локального аудиофайла через lofty.
