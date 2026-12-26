@@ -269,6 +269,8 @@ pub struct Strings {
     pub url_copied: &'static str,
     /// Настройка масштаба интерфейса.
     pub ui_scale: &'static str,
+    /// Кнопка разворачивания Now Playing.
+    pub expand: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -466,6 +468,7 @@ static EN: Strings = Strings {
     spectrum_placeholder: "Spectrum (soon)",
     url_copied: "URL copied",
     ui_scale: "UI scale",
+    expand: "Expand",
 };
 
 static RU: Strings = Strings {
@@ -659,6 +662,7 @@ static RU: Strings = Strings {
     spectrum_placeholder: "Спектр (скоро)",
     url_copied: "URL скопирован",
     ui_scale: "Масштаб интерфейса",
+    expand: "Развернуть",
 };
 
 #[cfg(test)]
