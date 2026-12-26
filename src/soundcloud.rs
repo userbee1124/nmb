@@ -124,6 +124,7 @@ fn entry_to_track(entry: &serde_json::Value) -> Option<Track> {
     Some(Track {
         title,
         artist,
+        album: String::new(),
         duration_secs,
         source: TrackSource::SoundCloud { id, url },
         cover_art: None,
@@ -467,6 +468,7 @@ mod tests {
         Track {
             title: title.to_owned(),
             artist: artist.to_owned(),
+            album: String::new(),
             duration_secs: 60,
             source: TrackSource::SoundCloud {
                 id: id.to_owned(),

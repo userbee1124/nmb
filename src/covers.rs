@@ -270,6 +270,7 @@ mod tests {
         Track {
             title: "T".to_owned(),
             artist: "A".to_owned(),
+            album: String::new(),
             duration_secs: 1,
             source,
             cover_art: None,

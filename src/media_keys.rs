@@ -452,6 +452,7 @@ mod tests {
         let track = Track {
             title: "T".to_owned(),
             artist: "A".to_owned(),
+            album: String::new(),
             duration_secs: 10,
             source: TrackSource::YouTube("yt123".to_owned()),
             cover_art: None,

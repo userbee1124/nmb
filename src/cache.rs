@@ -225,6 +225,7 @@ mod tests {
         Track {
             title: "Track".to_owned(),
             artist: "Artist".to_owned(),
+            album: String::new(),
             duration_secs: 120,
             source,
             cover_art: None,

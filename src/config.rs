@@ -7,6 +7,8 @@ use crate::theme::Theme;
 
 /// Лимит кэша YouTube по умолчанию (в мегабайтах).
 pub const DEFAULT_YOUTUBE_CACHE_MAX_MB: u64 = 512;
+/// Максимум уникальных запросов в истории поиска.
+pub const MAX_SEARCH_HISTORY: usize = 20;
 
 fn default_volume() -> f32 {
     0.7
@@ -75,6 +77,9 @@ pub struct AppConfig {
     pub sidebar_show_playlists: bool,
     #[serde(default = "default_true")]
     pub sidebar_show_history: bool,
+    /// История последних поисковых запросов (до 20 уникальных).
+    #[serde(default)]
+    pub search_history: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -99,6 +104,7 @@ impl Default for AppConfig {
             sidebar_show_queue: true,
             sidebar_show_playlists: true,
             sidebar_show_history: true,
+            search_history: Vec::new(),
         }
     }
 }
@@ -166,5 +172,10 @@ mod tests {
         assert_eq!(file_mode.cookies_mode, YoutubeCookiesMode::File);
         let serialized = serde_json::to_string(&file_mode).unwrap();
         assert!(serialized.contains("\"cookies_mode\":\"file\""));
+
+        assert!(legacy.search_history.is_empty());
+        let history: AppConfig =
+            serde_json::from_str(r#"{"search_history":["daft punk","jazz"]}"#).unwrap();
+        assert_eq!(history.search_history, vec!["daft punk", "jazz"]);
     }
 }

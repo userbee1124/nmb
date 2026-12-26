@@ -96,6 +96,25 @@ fn load_config_from(dir: &Path) -> AppConfig {
         .cookies_file
         .map(|path| path.trim().to_owned())
         .filter(|path| !path.is_empty());
+    let mut search_history = Vec::new();
+    for query in config.search_history {
+        let query = query.trim();
+        if query.is_empty() {
+            continue;
+        }
+        let lower = query.to_lowercase();
+        if search_history
+            .iter()
+            .any(|existing: &String| existing.to_lowercase() == lower)
+        {
+            continue;
+        }
+        search_history.push(query.to_owned());
+        if search_history.len() >= crate::config::MAX_SEARCH_HISTORY {
+            break;
+        }
+    }
+    config.search_history = search_history;
     config.theme.sanitize();
     for theme in &mut config.custom_themes {
         theme.sanitize();
@@ -192,6 +211,7 @@ mod tests {
         Track {
             title: title.to_owned(),
             artist: "Artist".to_owned(),
+            album: String::new(),
             duration_secs: 123,
             source,
             cover_art: Some(Arc::from(&b"cover"[..])),

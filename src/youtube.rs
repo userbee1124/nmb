@@ -441,6 +441,7 @@ fn entry_to_track(entry: &serde_json::Value) -> Option<Track> {
     Some(Track {
         title,
         artist,
+        album: String::new(),
         duration_secs,
         source: TrackSource::YouTube(video_id),
         cover_art: None,
@@ -1062,6 +1063,7 @@ mod tests {
         Track {
             title: title.to_owned(),
             artist: artist.to_owned(),
+            album: String::new(),
             duration_secs: 60,
             source: TrackSource::YouTube(id.to_owned()),
             cover_art: None,

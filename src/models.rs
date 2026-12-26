@@ -22,6 +22,9 @@ pub enum TrackSource {
 pub struct Track {
     pub title: String,
     pub artist: String,
+    /// Альбом (для локальных файлов из тегов; пустая строка для старых JSON).
+    #[serde(default)]
+    pub album: String,
     pub duration_secs: u32,
     pub source: TrackSource,
     /// Байты обложки (JPEG/PNG/…). В JSON не сохраняются: локальная

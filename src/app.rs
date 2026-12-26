@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent, AudioStatus};
 use crate::cache;
-use crate::config::{AppConfig, YoutubeCookiesMode};
+use crate::config::{AppConfig, YoutubeCookiesMode, MAX_SEARCH_HISTORY};
 use crate::covers;
 use crate::i18n::{self, Language};
 use crate::lyrics;
@@ -35,6 +35,52 @@ const MAX_ARTIST_ONLINE_CACHE: usize = 24;
 const MAX_LYRICS_CACHE: usize = 64;
 /// Максимум результатов одного онлайн-поиска.
 const MAX_SEARCH_RESULTS: usize = 30;
+/// Максимум записей в LRU-кэше онлайн-результатов поиска.
+const SEARCH_CACHE_LIMIT: usize = 32;
+/// TTL кэша онлайн-результатов поиска.
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(8 * 60);
+const SEARCH_SOURCE_SC: u8 = 1;
+const SEARCH_SOURCE_YT: u8 = 2;
+
+#[derive(Default)]
+struct SearchOnlineCache {
+    entries: HashMap<(u8, String), (Instant, Vec<Track>)>,
+    order: VecDeque<(u8, String)>,
+}
+
+impl SearchOnlineCache {
+    fn get(&mut self, source: u8, query: &str, now: Instant) -> Option<Vec<Track>> {
+        let key = (source, normalize_search_query(query));
+        let fresh = match self.entries.get(&key) {
+            Some((fetched_at, tracks))
+                if now.saturating_duration_since(*fetched_at) <= SEARCH_CACHE_TTL =>
+            {
+                Some(tracks.clone())
+            }
+            _ => None,
+        };
+        self.order.retain(|item| item != &key);
+        if fresh.is_some() {
+            self.order.push_back(key);
+        } else {
+            self.entries.remove(&key);
+        }
+        fresh
+    }
+
+    fn put(&mut self, source: u8, query: &str, tracks: Vec<Track>, now: Instant) {
+        let key = (source, normalize_search_query(query));
+        self.order.retain(|item| item != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (now, tracks));
+        while self.entries.len() > SEARCH_CACHE_LIMIT {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&old);
+        }
+    }
+}
 
 /// Список треков, из которого пользователь запустил воспроизведение.
 #[derive(Clone, Copy)]
@@ -57,6 +103,46 @@ enum SearchCategory {
     Tracks,
     Artists,
     Playlists,
+}
+
+/// Источник в объединённом поиске на Home.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum UnifiedSearchCategory {
+    #[default]
+    All,
+    Local,
+    SoundCloud,
+    YouTube,
+}
+
+/// Фильтр длительности в объединённом поиске.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SearchDurationFilter {
+    #[default]
+    Any,
+    Short,
+    Medium,
+    Long,
+}
+
+/// Сортировка результатов объединённого поиска.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SearchSort {
+    #[default]
+    Relevance,
+    DurationAsc,
+    DurationDesc,
+    TitleAz,
+    ArtistAz,
+}
+
+/// Нормализованная запись локального поискового индекса.
+struct LocalSearchEntry {
+    track: Track,
+    title_lower: String,
+    artist_lower: String,
+    album_lower: String,
+    path_lower: String,
 }
 
 /// Фильтр источника онлайн-треков на странице артиста.
@@ -90,6 +176,7 @@ struct TrackRowFlags {
     allow_drag: bool,
     show_cache_action: bool,
     show_reorder_buttons: bool,
+    show_source_badge: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -318,10 +405,28 @@ pub struct MusicApp {
     home_results: Vec<Track>,
     home_searching: bool,
     home_status: Option<String>,
+    home_search_category: UnifiedSearchCategory,
+    home_duration_filter: SearchDurationFilter,
+    home_cached_only: bool,
+    home_sort: SearchSort,
     home_search_request_id: u64,
     home_search_deadline: Option<Instant>,
     home_search_tx: Sender<(u64, Result<Vec<Track>, String>)>,
     home_search_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+    home_sc_results: Vec<Track>,
+    home_sc_searching: bool,
+    home_sc_error: Option<String>,
+    home_sc_fetched_for: Option<u64>,
+    home_yt_results: Vec<Track>,
+    home_yt_searching: bool,
+    home_yt_error: Option<String>,
+    home_yt_fetched_for: Option<u64>,
+    home_yt_search_tx: Sender<(u64, Result<Vec<Track>, String>)>,
+    home_yt_search_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+    search_online_cache: SearchOnlineCache,
+    local_search_index: Vec<LocalSearchEntry>,
+    local_search_index_fingerprint: Option<u64>,
+    focus_home_search: bool,
     home_recommendations: Vec<Track>,
     home_recs_loading: bool,
     home_recs_error: Option<String>,
@@ -416,6 +521,7 @@ impl MusicApp {
         let (sc_search_tx, sc_search_rx) = mpsc::channel();
         let (sc_cache_tx, sc_cache_rx) = mpsc::channel();
         let (home_search_tx, home_search_rx) = mpsc::channel();
+        let (home_yt_search_tx, home_yt_search_rx) = mpsc::channel();
         let (home_recs_tx, home_recs_rx) = mpsc::channel();
         let (home_yt_recs_tx, home_yt_recs_rx) = mpsc::channel();
         let (local_scan_tx, local_scan_rx) = mpsc::channel();
@@ -551,10 +657,28 @@ impl MusicApp {
             home_results: Vec::new(),
             home_searching: false,
             home_status: None,
+            home_search_category: UnifiedSearchCategory::All,
+            home_duration_filter: SearchDurationFilter::Any,
+            home_cached_only: false,
+            home_sort: SearchSort::Relevance,
             home_search_request_id: 0,
             home_search_deadline: None,
             home_search_tx,
             home_search_rx,
+            home_sc_results: Vec::new(),
+            home_sc_searching: false,
+            home_sc_error: None,
+            home_sc_fetched_for: None,
+            home_yt_results: Vec::new(),
+            home_yt_searching: false,
+            home_yt_error: None,
+            home_yt_fetched_for: None,
+            home_yt_search_tx,
+            home_yt_search_rx,
+            search_online_cache: SearchOnlineCache::default(),
+            local_search_index: Vec::new(),
+            local_search_index_fingerprint: None,
+            focus_home_search: false,
             home_recommendations: Vec::new(),
             home_recs_loading: false,
             home_recs_error: None,
@@ -865,12 +989,29 @@ impl MusicApp {
 
     /// Глобальные горячие клавиши (только без активного поля ввода).
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        let escape_pressed = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        if escape_pressed
+            && self.active_input_tab == Some(Tab::Home)
+            && !self.now_playing_open
+            && self.active_artist.is_none()
+            && self.playlist_add_track.is_none()
+        {
+            self.home_input.clear();
+            self.reset_home_search();
+            self.active_input_tab = None;
+            ctx.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
+            return;
+        }
         if ctx.wants_keyboard_input() {
             return;
         }
-        if ctx.input_mut(|input| {
-            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-        }) {
+        if escape_pressed {
             if self.now_playing_open {
                 self.now_playing_open = false;
                 self.lyrics_copy_notice = None;
@@ -888,6 +1029,18 @@ impl MusicApp {
                     }
                 });
             }
+        }
+        let focus_search = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Slash)
+                || input.consume_key(egui::Modifiers::CTRL, egui::Key::F)
+        });
+        if focus_search {
+            if self.player.active_tab != Tab::Home {
+                self.switch_tab(Tab::Home);
+            }
+            self.focus_home_search = true;
+            self.active_input_tab = Some(Tab::Home);
+            ctx.request_repaint();
         }
         if ctx.input_mut(|input| {
             input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
@@ -974,7 +1127,9 @@ impl MusicApp {
             self.start_sc_search();
         }
         if home_request {
-            self.start_home_search();
+            let query = self.home_input.clone();
+            self.record_search_history(&query);
+            self.start_home_search(false);
         }
     }
 
@@ -4303,6 +4458,15 @@ impl MusicApp {
         actions: RowActions,
         list: HomeListKind,
     ) {
+        let has_action = actions.artist.is_some()
+            || actions.remove_from_cache.is_some()
+            || actions.add_to_playlist.is_some()
+            || actions.play.is_some()
+            || actions.queue.is_some();
+        if matches!(list, HomeListKind::Search) && has_action {
+            let query = self.home_input.clone();
+            self.record_search_history(&query);
+        }
         if let Some(artist) = actions.artist {
             self.open_artist(artist, ctx);
             return;
@@ -4367,31 +4531,349 @@ impl MusicApp {
         self.egui_ctx.request_repaint();
     }
 
-    fn start_home_search(&mut self) {
-        let t = i18n::tr(self.config.language);
+    fn reset_home_search(&mut self) {
+        self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
+        self.home_search_deadline = None;
+        self.home_sc_searching = false;
+        self.home_yt_searching = false;
+        self.home_searching = false;
+        self.home_sc_error = None;
+        self.home_yt_error = None;
+        self.home_sc_fetched_for = None;
+        self.home_yt_fetched_for = None;
+        self.home_sc_results.clear();
+        self.home_yt_results.clear();
+        self.home_results.clear();
+        self.home_status = None;
+    }
+
+    fn start_home_search(&mut self, force_refresh: bool) {
         let query = self.home_input.trim().to_owned();
         if query.is_empty() {
-            self.home_status = Some(t.status_empty_query.to_owned());
-            return;
-        }
-        if !youtube::is_yt_dlp_available() {
-            self.home_status = Some(t.status_ytdlp_missing.to_owned());
+            self.home_status = Some(
+                i18n::tr(self.config.language)
+                    .status_empty_query
+                    .to_owned(),
+            );
             return;
         }
         self.home_search_deadline = None;
         self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
-        let request_id = self.home_search_request_id;
-        self.home_searching = true;
+        self.home_sc_results.clear();
+        self.home_yt_results.clear();
         self.home_results.clear();
-        self.home_status = Some(t.status_searching.to_owned());
-        let tx = self.home_search_tx.clone();
-        let repaint = self.egui_ctx.clone();
-        std::thread::spawn(move || {
-            let result = soundcloud::search_tracks(query, 20);
-            let _ = tx.send((request_id, result));
-            repaint.request_repaint();
+        self.home_sc_error = None;
+        self.home_yt_error = None;
+        self.home_sc_searching = false;
+        self.home_yt_searching = false;
+        self.home_sc_fetched_for = None;
+        self.home_yt_fetched_for = None;
+        self.home_status = None;
+        self.ensure_home_search_sources(force_refresh);
+    }
+
+    /// Запускает (или берёт из LRU-кэша) онлайн-поиск для нужных источников
+    /// текущей категории. Повторные переключения фильтров/категорий не дёргают
+    /// yt-dlp, пока запись в кэше свежая.
+    fn ensure_home_search_sources(&mut self, force_refresh: bool) {
+        let query = normalize_search_query(&self.home_input);
+        if query.is_empty() {
+            self.home_searching = false;
+            return;
+        }
+        let lang = self.config.language;
+        let request_id = self.home_search_request_id;
+        let now = Instant::now();
+        let need_sc = matches!(
+            self.home_search_category,
+            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+        );
+        let need_yt = matches!(
+            self.home_search_category,
+            UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+        );
+
+        if need_sc && self.home_sc_fetched_for != Some(request_id) {
+            if !force_refresh {
+                if let Some(tracks) =
+                    self.search_online_cache.get(SEARCH_SOURCE_SC, &query, now)
+                {
+                    self.home_sc_results = tracks;
+                    self.home_sc_error = None;
+                    self.home_sc_searching = false;
+                    self.home_sc_fetched_for = Some(request_id);
+                }
+            }
+            if self.home_sc_fetched_for != Some(request_id) {
+                self.home_sc_results.clear();
+                self.home_sc_error = None;
+                self.home_sc_searching = true;
+                self.home_sc_fetched_for = Some(request_id);
+                if !youtube::is_yt_dlp_available() {
+                    self.home_sc_searching = false;
+                    self.home_sc_error = Some(i18n::tr(lang).status_ytdlp_missing.to_owned());
+                } else {
+                    let search_query = self.home_input.trim().to_owned();
+                    let tx = self.home_search_tx.clone();
+                    let repaint = self.egui_ctx.clone();
+                    std::thread::spawn(move || {
+                        let result =
+                            soundcloud::search_tracks(search_query, MAX_SEARCH_RESULTS);
+                        let _ = tx.send((request_id, result));
+                        repaint.request_repaint();
+                    });
+                    self.egui_ctx.request_repaint();
+                }
+            }
+        }
+
+        if need_yt && self.home_yt_fetched_for != Some(request_id) {
+            if !force_refresh {
+                if let Some(tracks) =
+                    self.search_online_cache.get(SEARCH_SOURCE_YT, &query, now)
+                {
+                    self.home_yt_results = tracks;
+                    self.home_yt_error = None;
+                    self.home_yt_searching = false;
+                    self.home_yt_fetched_for = Some(request_id);
+                }
+            }
+            if self.home_yt_fetched_for != Some(request_id) {
+                self.home_yt_results.clear();
+                self.home_yt_error = None;
+                self.home_yt_searching = true;
+                self.home_yt_fetched_for = Some(request_id);
+                if !youtube::is_yt_dlp_available() {
+                    self.home_yt_searching = false;
+                    self.home_yt_error = Some(i18n::tr(lang).status_ytdlp_missing.to_owned());
+                } else {
+                    let search_query = self.home_input.trim().to_owned();
+                    let cookies = self.yt_cookies();
+                    let tx = self.home_yt_search_tx.clone();
+                    let repaint = self.egui_ctx.clone();
+                    std::thread::spawn(move || {
+                        let result = youtube::search_tracks(
+                            search_query,
+                            MAX_SEARCH_RESULTS,
+                            &cookies,
+                        );
+                        let _ = tx.send((request_id, result));
+                        repaint.request_repaint();
+                    });
+                    self.egui_ctx.request_repaint();
+                }
+            }
+        }
+
+        self.home_searching = self.home_sc_searching || self.home_yt_searching;
+    }
+
+    fn record_search_history(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        let lower = query.to_lowercase();
+        self.config
+            .search_history
+            .retain(|existing| existing.to_lowercase() != lower);
+        self.config.search_history.insert(0, query.to_owned());
+        self.config.search_history.truncate(MAX_SEARCH_HISTORY);
+        self.persist_config();
+    }
+
+    fn remove_search_history_at(&mut self, index: usize) {
+        if index < self.config.search_history.len() {
+            self.config.search_history.remove(index);
+            self.persist_config();
+        }
+    }
+
+    fn clear_search_history(&mut self) {
+        if !self.config.search_history.is_empty() {
+            self.config.search_history.clear();
+            self.persist_config();
+        }
+    }
+
+    fn local_search_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.local_tracks.len().hash(&mut hasher);
+        for track in &self.local_tracks {
+            hash_track_identity(track, &mut hasher);
+            track.album.hash(&mut hasher);
+            track.duration_secs.hash(&mut hasher);
+        }
+        self.playlists.len().hash(&mut hasher);
+        for playlist in &self.playlists {
+            playlist.id.hash(&mut hasher);
+            playlist.tracks.len().hash(&mut hasher);
+            for track in &playlist.tracks {
+                hash_track_identity(track, &mut hasher);
+                track.album.hash(&mut hasher);
+                track.duration_secs.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Перестраивает нормализованный локальный индекс только при изменении
+    /// библиотеки или плейлистов.
+    fn ensure_local_search_index(&mut self) {
+        let fingerprint = self.local_search_fingerprint();
+        if self.local_search_index_fingerprint == Some(fingerprint) {
+            return;
+        }
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_track = |track: &Track| {
+            let source_key = match &track.source {
+                TrackSource::Local(path) => format!("local:{}", path.display()),
+                TrackSource::YouTube(id) => format!("yt:{id}"),
+                TrackSource::SoundCloud { id, .. } => format!("sc:{id}"),
+            };
+            if !seen.insert(source_key) {
+                return;
+            }
+            let path_lower = match &track.source {
+                TrackSource::Local(path) => path.to_string_lossy().to_lowercase(),
+                _ => String::new(),
+            };
+            entries.push(LocalSearchEntry {
+                track: track.clone(),
+                title_lower: normalize_artist_token(&track.title),
+                artist_lower: normalize_artist_token(&track.artist),
+                album_lower: normalize_artist_token(&track.album),
+                path_lower,
+            });
+        };
+        for track in &self.local_tracks {
+            push_track(track);
+        }
+        for playlist in &self.playlists {
+            for track in &playlist.tracks {
+                push_track(track);
+            }
+        }
+        self.local_search_index = entries;
+        self.local_search_index_fingerprint = Some(fingerprint);
+    }
+
+    fn compute_home_results(&self, query: &str, cache_dir: &Path) -> Vec<Track> {
+        let category = self.home_search_category;
+        let mut scored: Vec<(i32, Track)> = Vec::new();
+        let mut seen = HashSet::new();
+        let use_song_dedup = category == UnifiedSearchCategory::All;
+
+        if matches!(
+            category,
+            UnifiedSearchCategory::All | UnifiedSearchCategory::Local
+        ) {
+            for entry in &self.local_search_index {
+                let score = score_local_search_entry(entry, query);
+                if score <= 0 {
+                    continue;
+                }
+                if use_song_dedup && !seen.insert(soundcloud::track_dedup_key(&entry.track)) {
+                    continue;
+                }
+                scored.push((score, entry.track.clone()));
+            }
+        }
+        if matches!(
+            category,
+            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+        ) {
+            for track in &self.home_sc_results {
+                let score = score_online_search_track(track, query);
+                if use_song_dedup && !seen.insert(soundcloud::track_dedup_key(track)) {
+                    continue;
+                }
+                scored.push((score, track.clone()));
+            }
+        }
+        if matches!(
+            category,
+            UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+        ) {
+            for track in &self.home_yt_results {
+                let score = score_online_search_track(track, query);
+                if use_song_dedup && !seen.insert(soundcloud::track_dedup_key(track)) {
+                    continue;
+                }
+                scored.push((score, track.clone()));
+            }
+        }
+
+        scored.retain(|(_, track)| {
+            duration_matches_filter(track.duration_secs, self.home_duration_filter)
+                && (!self.home_cached_only || track_is_available_offline(cache_dir, track))
         });
-        self.egui_ctx.request_repaint();
+
+        match self.home_sort {
+            SearchSort::Relevance => {
+                // Стабильная сортировка сохраняет порядок API для онлайн-источников
+                // и порядок индекса для локальных результатов при равном score.
+                scored.sort_by(|left, right| right.0.cmp(&left.0));
+            }
+            SearchSort::DurationAsc => {
+                scored.sort_by(|left, right| {
+                    left.1
+                        .duration_secs
+                        .cmp(&right.1.duration_secs)
+                        .then_with(|| {
+                            left.1
+                                .title
+                                .to_lowercase()
+                                .cmp(&right.1.title.to_lowercase())
+                        })
+                });
+            }
+            SearchSort::DurationDesc => {
+                scored.sort_by(|left, right| {
+                    right
+                        .1
+                        .duration_secs
+                        .cmp(&left.1.duration_secs)
+                        .then_with(|| {
+                            left.1
+                                .title
+                                .to_lowercase()
+                                .cmp(&right.1.title.to_lowercase())
+                        })
+                });
+            }
+            SearchSort::TitleAz => {
+                scored.sort_by(|left, right| {
+                    left.1
+                        .title
+                        .to_lowercase()
+                        .cmp(&right.1.title.to_lowercase())
+                        .then_with(|| {
+                            left.1
+                                .artist
+                                .to_lowercase()
+                                .cmp(&right.1.artist.to_lowercase())
+                        })
+                });
+            }
+            SearchSort::ArtistAz => {
+                scored.sort_by(|left, right| {
+                    left.1
+                        .artist
+                        .to_lowercase()
+                        .cmp(&right.1.artist.to_lowercase())
+                        .then_with(|| {
+                            left.1
+                                .title
+                                .to_lowercase()
+                                .cmp(&right.1.title.to_lowercase())
+                        })
+                });
+            }
+        }
+
+        scored.into_iter().map(|(_, track)| track).collect()
     }
 
     fn drain_home_events(&mut self, ctx: &egui::Context) {
@@ -4417,22 +4899,54 @@ impl MusicApp {
                 continue;
             }
             received = true;
-            self.home_searching = false;
+            self.home_sc_searching = false;
+            let query = normalize_search_query(&self.home_input);
             match result {
                 Ok(mut tracks) => {
                     tracks.truncate(MAX_SEARCH_RESULTS);
-                    let count = tracks.len();
-                    self.home_results = tracks;
-                    self.home_status = Some(
-                        i18n::tr(self.config.language)
-                            .status_found
-                            .replace("{count}", &count.to_string()),
-                    );
+                    self.home_sc_error = None;
+                    if !query.is_empty() {
+                        self.search_online_cache.put(
+                            SEARCH_SOURCE_SC,
+                            &query,
+                            tracks.clone(),
+                            Instant::now(),
+                        );
+                    }
+                    self.home_sc_results = tracks;
                 }
                 Err(message) => {
-                    self.home_status = Some(message);
+                    self.home_sc_error = Some(message);
                 }
             }
+            self.home_searching = self.home_sc_searching || self.home_yt_searching;
+        }
+        while let Ok((request_id, result)) = self.home_yt_search_rx.try_recv() {
+            if request_id != self.home_search_request_id {
+                continue;
+            }
+            received = true;
+            self.home_yt_searching = false;
+            let query = normalize_search_query(&self.home_input);
+            match result {
+                Ok(mut tracks) => {
+                    tracks.truncate(MAX_SEARCH_RESULTS);
+                    self.home_yt_error = None;
+                    if !query.is_empty() {
+                        self.search_online_cache.put(
+                            SEARCH_SOURCE_YT,
+                            &query,
+                            tracks.clone(),
+                            Instant::now(),
+                        );
+                    }
+                    self.home_yt_results = tracks;
+                }
+                Err(message) => {
+                    self.home_yt_error = Some(message);
+                }
+            }
+            self.home_searching = self.home_sc_searching || self.home_yt_searching;
         }
         while let Ok((request_id, result)) = self.home_yt_recs_rx.try_recv() {
             if request_id != self.home_yt_recs_request_id {
@@ -4483,19 +4997,55 @@ impl MusicApp {
             &mut self.active_input_tab,
             Tab::Home,
         );
+        if self.focus_home_search {
+            response.request_focus();
+            self.active_input_tab = Some(Tab::Home);
+            self.focus_home_search = false;
+        }
         let submitted = ui.input(|input| input.key_pressed(egui::Key::Enter))
             && (response.has_focus() || response.lost_focus());
         if response.changed() {
-            if self.home_input.trim().is_empty() {
-                self.home_search_deadline = None;
-                self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
-                self.home_searching = false;
-                self.home_results.clear();
-                self.home_status = None;
-            } else {
+            self.reset_home_search();
+            if !self.home_input.trim().is_empty()
+                && self.home_search_category != UnifiedSearchCategory::Local
+            {
                 let delay = Duration::from_millis(450);
                 self.home_search_deadline = Some(Instant::now() + delay);
                 ui.ctx().request_repaint_after(delay);
+            }
+        }
+        ui.add_space(8.0);
+
+        // Категории объединённого поиска: All / Local / SoundCloud / YouTube.
+        let mut selected_category = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (category, label) in [
+                (UnifiedSearchCategory::All, t.all),
+                (UnifiedSearchCategory::Local, t.tab_local),
+                (UnifiedSearchCategory::SoundCloud, t.tab_soundcloud),
+                (UnifiedSearchCategory::YouTube, t.tab_youtube),
+            ] {
+                if filter_chip(
+                    ui,
+                    &home_theme,
+                    label,
+                    self.home_search_category == category,
+                ) {
+                    selected_category = Some(category);
+                }
+            }
+        });
+        if let Some(category) = selected_category {
+            if category != self.home_search_category {
+                self.home_search_category = category;
+                if category == UnifiedSearchCategory::Local {
+                    self.home_search_deadline = None;
+                } else if self.home_search_deadline.is_none()
+                    && !self.home_input.trim().is_empty()
+                {
+                    self.ensure_home_search_sources(false);
+                }
             }
         }
 
@@ -4528,7 +5078,17 @@ impl MusicApp {
             if ui.add(refresh_button).clicked() {
                 refresh_clicked = true;
             }
-            if self.home_searching {
+            let searching = (matches!(
+                self.home_search_category,
+                UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+            ) && self.home_sc_searching)
+                || (matches!(
+                    self.home_search_category,
+                    UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+                ) && self.home_yt_searching)
+                || (self.home_search_deadline.is_some()
+                    && !self.home_input.trim().is_empty());
+            if searching {
                 ui.add(
                     Label::new(
                         RichText::new(t.status_searching)
@@ -4552,11 +5112,7 @@ impl MusicApp {
 
         if clear_clicked {
             self.home_input.clear();
-            self.home_search_deadline = None;
-            self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
-            self.home_searching = false;
-            self.home_results.clear();
-            self.home_status = None;
+            self.reset_home_search();
             if !self.home_recs_loading
                 && !self.home_yt_recs_loading
                 && !self.home_recs_loaded
@@ -4568,30 +5124,182 @@ impl MusicApp {
             }
         }
         if submitted {
-            self.start_home_search();
+            let query = self.home_input.clone();
+            self.record_search_history(&query);
+            self.start_home_search(false);
         }
         if refresh_clicked {
             if self.home_input.trim().is_empty() {
                 self.start_home_recommendations(true);
                 self.start_home_youtube_recommendations(true);
             } else {
-                self.start_home_search();
+                let query = self.home_input.clone();
+                self.record_search_history(&query);
+                self.start_home_search(true);
             }
         }
-        ui.add_space(12.0);
+        if !self.home_input.trim().is_empty() && self.home_search_deadline.is_none() {
+            self.ensure_home_search_sources(false);
+        }
 
         let showing_recommendations = self.home_input.trim().is_empty();
-        if !showing_recommendations && self.home_results.is_empty() {
-            if self.home_searching {
-                empty_state(ui, t.status_searching);
-            } else if let Some(status) = self.home_status.clone().filter(|text| !text.is_empty())
-            {
-                empty_state(ui, &status);
-            } else {
-                empty_state(ui, t.nothing_found);
+        let query = normalize_search_query(&self.home_input);
+        let mut history_selected: Option<String> = None;
+        let mut history_removed: Option<usize> = None;
+        let mut clear_history_clicked = false;
+        let mut reset_filters_clicked = false;
+
+        if !showing_recommendations {
+            ui.add_space(8.0);
+            // Компактная панель фильтров: длительность + только кэш.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (filter, label) in [
+                    (SearchDurationFilter::Any, t.duration_any),
+                    (SearchDurationFilter::Short, t.duration_short),
+                    (SearchDurationFilter::Medium, t.duration_medium),
+                    (SearchDurationFilter::Long, t.duration_long),
+                ] {
+                    if filter_chip(ui, &home_theme, label, self.home_duration_filter == filter) {
+                        self.home_duration_filter = filter;
+                    }
+                }
+                if filter_chip(ui, &home_theme, t.all, !self.home_cached_only) {
+                    self.home_cached_only = false;
+                }
+                if filter_chip(ui, &home_theme, t.cached_only, self.home_cached_only) {
+                    self.home_cached_only = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add(
+                    Label::new(
+                        RichText::new(t.sort_by)
+                            .size(11.5)
+                            .color(home_theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+                for (sort, label) in [
+                    (SearchSort::Relevance, t.sort_relevance),
+                    (SearchSort::DurationAsc, t.sort_duration_asc),
+                    (SearchSort::DurationDesc, t.sort_duration_desc),
+                    (SearchSort::TitleAz, t.sort_title_az),
+                    (SearchSort::ArtistAz, t.sort_artist_az),
+                ] {
+                    if filter_chip(ui, &home_theme, label, self.home_sort == sort) {
+                        self.home_sort = sort;
+                    }
+                }
+            });
+
+            if matches!(
+                self.home_search_category,
+                UnifiedSearchCategory::All | UnifiedSearchCategory::Local
+            ) {
+                self.ensure_local_search_index();
             }
-            return;
+            let cache_dir = self.config.cache_dir();
+            let display_tracks = self.compute_home_results(&query, &cache_dir);
+            self.home_results = display_tracks;
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let count_label = t
+                    .results_count
+                    .replace("{count}", &self.home_results.len().to_string());
+                ui.add(
+                    Label::new(
+                        RichText::new(count_label)
+                            .size(12.0)
+                            .color(home_theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clear_filters_button = Button::new(
+                        RichText::new(t.clear_filters)
+                            .size(12.0)
+                            .color(home_theme.text_primary),
+                    )
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::ZERO);
+                    if ui.add(clear_filters_button).clicked() {
+                        reset_filters_clicked = true;
+                    }
+                });
+            });
+        } else if !self.config.search_history.is_empty() {
+            // Недавние запросы: компактные чипы с удалением и очисткой истории.
+            ui.add_space(8.0);
+            let history = self.config.search_history.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add(
+                    Label::new(
+                        RichText::new(t.recent_searches)
+                            .size(11.5)
+                            .strong()
+                            .color(home_theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+                for (index, query_text) in history.iter().enumerate() {
+                    let chip = Button::new(
+                        RichText::new(query_text)
+                            .size(12.0)
+                            .color(home_theme.text_primary),
+                    )
+                    .fill(home_theme.surface)
+                    .stroke(home_theme.border_stroke())
+                    .rounding(Rounding::ZERO);
+                    if ui.add(chip).clicked() {
+                        history_selected = Some(query_text.clone());
+                    }
+                    let remove_button = Button::new(
+                        RichText::new("×")
+                            .size(12.0)
+                            .color(home_theme.text_muted),
+                    )
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::ZERO);
+                    if ui
+                        .add(remove_button)
+                        .on_hover_text(t.clear_search)
+                        .clicked()
+                    {
+                        history_removed = Some(index);
+                    }
+                }
+                let clear_history_button = Button::new(
+                    RichText::new(t.clear_history)
+                        .size(11.5)
+                        .color(home_theme.text_muted),
+                )
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::ZERO);
+                if ui.add(clear_history_button).clicked() {
+                    clear_history_clicked = true;
+                }
+            });
         }
+
+        if reset_filters_clicked {
+            self.home_duration_filter = SearchDurationFilter::Any;
+            self.home_cached_only = false;
+            self.home_sort = SearchSort::Relevance;
+        }
+        if let Some(index) = history_removed {
+            self.remove_search_history_at(index);
+        } else if clear_history_clicked {
+            self.clear_search_history();
+        } else if let Some(query_text) = history_selected {
+            self.home_input = query_text.clone();
+            self.record_search_history(&query_text);
+            self.start_home_search(false);
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(12.0);
 
         let current_source = self.current_track().map(|track| track.source.clone());
         let is_playing = self.player.is_playing;
@@ -4605,6 +5313,22 @@ impl MusicApp {
         let yt_error = self.home_yt_recs_error.clone();
         let sc_tracks = &self.home_recommendations;
         let yt_tracks = &self.home_yt_recommendations;
+        let search_category = self.home_search_category;
+        let show_source_badge = search_category == UnifiedSearchCategory::All;
+        let sc_search_error = self.home_sc_error.clone();
+        let yt_search_error = self.home_yt_error.clone();
+        let sc_searching = self.home_sc_searching;
+        let yt_searching = self.home_yt_searching;
+        let search_pending = (matches!(
+            search_category,
+            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+        ) && sc_searching)
+            || (matches!(
+                search_category,
+                UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+            ) && yt_searching)
+            || (self.home_search_deadline.is_some() && !query.is_empty());
+        let search_status = self.home_status.clone();
         let search_tracks = &self.home_results;
         let mut cover_loader = PlaylistCoverLoader {
             cache_dir: &cache_dir,
@@ -4735,15 +5459,64 @@ impl MusicApp {
                         );
                     }
                 } else {
-                    search_actions = render_track_list_rows(
-                        ui,
-                        &home_theme,
-                        language,
-                        &mut cover_loader,
-                        search_tracks,
-                        current_source.as_ref(),
-                        is_playing,
-                    );
+                    if matches!(
+                        search_category,
+                        UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+                    ) {
+                        if let Some(message) = sc_search_error.as_deref().filter(|_| !sc_searching)
+                        {
+                            search_error_banner(
+                                ui,
+                                &home_theme,
+                                t.tab_soundcloud,
+                                &short_error_message(message),
+                            );
+                        }
+                    }
+                    if matches!(
+                        search_category,
+                        UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+                    ) {
+                        if let Some(message) = yt_search_error.as_deref().filter(|_| !yt_searching)
+                        {
+                            search_error_banner(
+                                ui,
+                                &home_theme,
+                                t.tab_youtube,
+                                &short_error_message(message),
+                            );
+                        }
+                    }
+                    if search_tracks.is_empty() {
+                        let message = if search_pending {
+                            t.status_searching
+                        } else if let Some(status) =
+                            search_status.as_deref().filter(|text| !text.is_empty())
+                        {
+                            status
+                        } else {
+                            t.nothing_found
+                        };
+                        ui.add(
+                            Label::new(
+                                RichText::new(message)
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        search_actions = render_search_rows(
+                            ui,
+                            &home_theme,
+                            language,
+                            &mut cover_loader,
+                            search_tracks,
+                            current_source.as_ref(),
+                            is_playing,
+                            show_source_badge,
+                        );
+                    }
                 }
             });
 
@@ -6771,6 +7544,7 @@ fn draw_track_row(
                     let move_col_w = 28.0_f32;
                     let cache_col_w = 132.0_f32;
                     let remove_col_w = 28.0_f32;
+                    let source_col_w = 54.0_f32;
                     let handle_combined = flags.allow_drag && flags.show_cover;
 
                     let mut fixed_sum = 0.0_f32;
@@ -6798,6 +7572,10 @@ fn draw_track_row(
                     }
                     if flags.show_cache_action {
                         fixed_sum += cache_col_w;
+                        fixed_children += 1;
+                    }
+                    if flags.show_source_badge {
+                        fixed_sum += source_col_w;
                         fixed_children += 1;
                     }
                     if flags.allow_drag {
@@ -6911,6 +7689,39 @@ fn draw_track_row(
                             }
                         },
                     );
+
+                    if flags.show_source_badge {
+                        let (badge_label, badge_color) = match &track.source {
+                            TrackSource::Local(_) => ("LOCAL", theme.accent),
+                            TrackSource::SoundCloud { .. } => ("SC", theme.text_primary),
+                            TrackSource::YouTube(_) => ("YT", theme.danger),
+                        };
+                        let (badge_area, _) = ui.allocate_exact_size(
+                            egui::vec2(source_col_w, 24.0),
+                            Sense::hover(),
+                        );
+                        let badge_rect = egui::Rect::from_center_size(
+                            badge_area.center(),
+                            egui::vec2(source_col_w - 6.0, 20.0),
+                        );
+                        ui.painter().rect_filled(
+                            badge_rect,
+                            Rounding::ZERO,
+                            theme.surface,
+                        );
+                        ui.painter().rect_stroke(
+                            badge_rect,
+                            Rounding::ZERO,
+                            theme.border_stroke(),
+                        );
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            badge_label,
+                            FontId::proportional(10.0),
+                            badge_color,
+                        );
+                    }
 
                     ui.add_sized(
                         [duration_col_w, 30.0],
@@ -7142,6 +7953,40 @@ fn render_track_list_rows(
         allow_drag: false,
         show_cache_action: true,
         show_reorder_buttons: false,
+        show_source_badge: false,
+    };
+    let len = tracks.len();
+    render_track_rows_with_flags(
+        ui,
+        theme,
+        language,
+        cover_loader,
+        tracks,
+        current_source,
+        is_playing,
+        flags,
+        0..len,
+    )
+}
+
+/// Строки объединённого поиска: опциональный бейдж источника (Local/SC/YT).
+#[allow(clippy::too_many_arguments)]
+fn render_search_rows(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    tracks: &[Track],
+    current_source: Option<&TrackSource>,
+    is_playing: bool,
+    show_source_badge: bool,
+) -> RowActions {
+    let flags = TrackRowFlags {
+        show_cover: true,
+        allow_drag: false,
+        show_cache_action: true,
+        show_reorder_buttons: false,
+        show_source_badge,
     };
     let len = tracks.len();
     render_track_rows_with_flags(
@@ -7302,6 +8147,7 @@ fn render_playlist_detail_rows(
         allow_drag: true,
         show_cache_action: true,
         show_reorder_buttons: true,
+        show_source_badge: false,
     };
     render_track_rows_with_flags(
         ui,
@@ -7650,6 +8496,8 @@ impl eframe::App for MusicApp {
             || self.is_caching
             || self.sc_searching
             || self.is_sc_caching
+            || self.home_searching
+            || self.home_search_deadline.is_some()
             || self.is_loading_cover
             || !self.art_pending.is_empty()
             || self.lyrics_loading_key.is_some()
@@ -7733,6 +8581,7 @@ fn read_track(path: &Path, language: Language) -> Track {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
     let mut artist = i18n::tr(language).unknown_artist.to_owned();
+    let mut album = String::new();
     let mut duration_secs = 0_u32;
 
     if let Ok(tagged_file) = lofty::read_from_path(path) {
@@ -7756,12 +8605,19 @@ fn read_track(path: &Path, language: Language) -> Track {
                     artist = value.to_owned();
                 }
             }
+            if let Some(value) = tag.album() {
+                let value = value.trim();
+                if !value.is_empty() {
+                    album = value.to_owned();
+                }
+            }
         }
     }
 
     Track {
         title,
         artist,
+        album,
         duration_secs,
         source: TrackSource::Local(path.to_path_buf()),
         cover_art: None,
@@ -7924,6 +8780,132 @@ fn short_error_message(message: &str) -> String {
     } else {
         line.to_owned()
     }
+}
+
+fn fuzzy_subsequence(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut chars = haystack.chars();
+    needle.chars().all(|wanted| chars.any(|ch| ch == wanted))
+}
+
+fn search_field_rank(
+    field: &str,
+    query: &str,
+    exact: i32,
+    starts: i32,
+    contains: i32,
+    fuzzy: i32,
+) -> i32 {
+    if field.is_empty() || query.is_empty() {
+        return 0;
+    }
+    if field == query {
+        exact
+    } else if field.starts_with(query) {
+        starts
+    } else if field.contains(query) {
+        contains
+    } else if fuzzy_subsequence(field, query) {
+        fuzzy
+    } else {
+        0
+    }
+}
+
+fn score_local_search_entry(entry: &LocalSearchEntry, query: &str) -> i32 {
+    if query.is_empty() {
+        return 0;
+    }
+    let mut score = 0;
+    score += search_field_rank(&entry.title_lower, query, 100, 70, 45, 20);
+    score += search_field_rank(&entry.artist_lower, query, 90, 60, 35, 15);
+    score += search_field_rank(&entry.album_lower, query, 80, 50, 30, 10);
+    score += search_field_rank(&entry.path_lower, query, 70, 45, 25, 8);
+    if score > 0 {
+        return score;
+    }
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return 0;
+    }
+    let fields = [
+        entry.title_lower.as_str(),
+        entry.artist_lower.as_str(),
+        entry.album_lower.as_str(),
+        entry.path_lower.as_str(),
+    ];
+    if tokens.iter().all(|token| {
+        fields
+            .iter()
+            .any(|field| field.contains(token) || fuzzy_subsequence(field, token))
+    }) {
+        10 + tokens.len() as i32 * 2
+    } else {
+        0
+    }
+}
+
+fn score_online_search_track(track: &Track, query: &str) -> i32 {
+    let score = rank_track(track, query);
+    if score > 0 {
+        return score;
+    }
+    let title = track.title.to_lowercase();
+    let artist = track.artist.to_lowercase();
+    if fuzzy_subsequence(&title, query) || fuzzy_subsequence(&artist, query) {
+        10
+    } else {
+        // Результат пришёл из поиска источника — оставляем его даже при
+        // нестрогом совпадении названия/исполнителя.
+        1
+    }
+}
+
+fn duration_matches_filter(secs: u32, filter: SearchDurationFilter) -> bool {
+    match filter {
+        SearchDurationFilter::Any => true,
+        SearchDurationFilter::Short => secs > 0 && secs < 300,
+        SearchDurationFilter::Medium => (300..=1200).contains(&secs),
+        SearchDurationFilter::Long => secs > 1200,
+    }
+}
+
+fn track_is_available_offline(cache_dir: &Path, track: &Track) -> bool {
+    matches!(track.source, TrackSource::Local(_)) || cache::is_track_cached(cache_dir, track)
+}
+
+/// Компактный баннер ошибки конкретного онлайн-источника в результатах поиска.
+fn search_error_banner(ui: &mut egui::Ui, theme: &Theme, source: &str, message: &str) {
+    Frame::none()
+        .fill(theme.surface)
+        .stroke(theme.border_stroke())
+        .rounding(Rounding::ZERO)
+        .inner_margin(Margin::symmetric(10.0, 6.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(source)
+                            .size(11.5)
+                            .strong()
+                            .color(theme.danger),
+                    )
+                    .selectable(false),
+                );
+                ui.add(
+                    Label::new(
+                        RichText::new(message)
+                            .size(12.0)
+                            .color(theme.text_muted),
+                    )
+                    .selectable(false)
+                    .truncate(),
+                );
+            });
+        });
+    ui.add_space(6.0);
 }
 
 fn rank_name(name: &str, query: &str) -> i32 {

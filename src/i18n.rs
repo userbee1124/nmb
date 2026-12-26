@@ -219,6 +219,34 @@ pub struct Strings {
     pub sidebar: &'static str,
     /// Секция настроек «Аудио / Поведение».
     pub audio_behavior: &'static str,
+    /// Фильтр длительности «Любая».
+    pub duration_any: &'static str,
+    /// Фильтр длительности «< 5 min».
+    pub duration_short: &'static str,
+    /// Фильтр длительности «5–20 min».
+    pub duration_medium: &'static str,
+    /// Фильтр длительности «> 20 min».
+    pub duration_long: &'static str,
+    /// Фильтр «Только кэш».
+    pub cached_only: &'static str,
+    /// Подпись сортировки.
+    pub sort_by: &'static str,
+    /// Сортировка по релевантности.
+    pub sort_relevance: &'static str,
+    /// Сортировка по длительности (по возрастанию).
+    pub sort_duration_asc: &'static str,
+    /// Сортировка по длительности (по убыванию).
+    pub sort_duration_desc: &'static str,
+    /// Сортировка по названию (A–Z).
+    pub sort_title_az: &'static str,
+    /// Сортировка по артисту (A–Z).
+    pub sort_artist_az: &'static str,
+    /// Счётчик найденных треков.
+    pub results_count: &'static str,
+    /// Кнопка сброса фильтров поиска.
+    pub clear_filters: &'static str,
+    /// Заголовок недавних запросов.
+    pub recent_searches: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -236,7 +264,7 @@ static EN: Strings = Strings {
     tab_settings: "Settings",
 
     search_local: "Search local library…",
-    search_home: "Search SoundCloud…",
+    search_home: "Search local, SoundCloud, YouTube…",
     search_youtube: "Paste a YouTube link…",
     search_soundcloud: "Search SoundCloud…",
     search_queue: "Search queue…",
@@ -391,6 +419,20 @@ static EN: Strings = Strings {
     appearance: "Appearance",
     sidebar: "Sidebar",
     audio_behavior: "Audio / Behavior",
+    duration_any: "Any",
+    duration_short: "< 5 min",
+    duration_medium: "5–20 min",
+    duration_long: "> 20 min",
+    cached_only: "Cached only",
+    sort_by: "Sort",
+    sort_relevance: "Relevance",
+    sort_duration_asc: "Duration (asc)",
+    sort_duration_desc: "Duration (desc)",
+    sort_title_az: "Title (A–Z)",
+    sort_artist_az: "Artist (A–Z)",
+    results_count: "{count} results",
+    clear_filters: "Clear",
+    recent_searches: "Recent searches",
 };
 
 static RU: Strings = Strings {
@@ -404,7 +446,7 @@ static RU: Strings = Strings {
     tab_settings: "Настройки",
 
     search_local: "Поиск в библиотеке…",
-    search_home: "Поиск в SoundCloud…",
+    search_home: "Поиск: локально, SoundCloud, YouTube…",
     search_youtube: "Вставьте ссылку на YouTube…",
     search_soundcloud: "Поиск в SoundCloud…",
     search_queue: "Поиск в очереди…",
@@ -559,6 +601,20 @@ static RU: Strings = Strings {
     appearance: "Внешний вид",
     sidebar: "Боковая панель",
     audio_behavior: "Аудио / Поведение",
+    duration_any: "Любая",
+    duration_short: "< 5 мин",
+    duration_medium: "5–20 мин",
+    duration_long: "> 20 мин",
+    cached_only: "Только кэш",
+    sort_by: "Сортировка",
+    sort_relevance: "По релевантности",
+    sort_duration_asc: "Длительность (возр.)",
+    sort_duration_desc: "Длительность (убыв.)",
+    sort_title_az: "Название (А–Я)",
+    sort_artist_az: "Исполнитель (А–Я)",
+    results_count: "{count} результатов",
+    clear_filters: "Сбросить",
+    recent_searches: "Недавние запросы",
 };
 
 #[cfg(test)]
