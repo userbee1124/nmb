@@ -400,7 +400,11 @@ impl MusicApp {
         let (art_res_tx, art_res_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         std::thread::spawn(move || {
             while let Ok((key, cache_dir, track, size)) = art_req_rx.recv() {
-                let image = covers::load_cover_image_sized(&cache_dir, &track, size);
+                let image = if size == covers::COVER_THUMB_SIZE {
+                    covers::get_cover_or_default(&cache_dir, &track)
+                } else {
+                    covers::load_cover_image_sized(&cache_dir, &track, size)
+                };
                 let _ = art_res_tx.send((key, image));
             }
         });
@@ -5719,6 +5723,14 @@ impl MusicApp {
         let is_playing = self.player.is_playing;
         let cache_dir = self.config.cache_dir();
         let mut actions = PlaylistDetailActions::default();
+        let tracks_slice = &self.playlists[playlist_index].tracks;
+        let mut cover_loader = PlaylistCoverLoader {
+            cache_dir: &cache_dir,
+            art_cache: &self.art_cache,
+            art_pending: &mut self.art_pending,
+            art_req_tx: &self.art_req_tx,
+            art_requests_this_frame: &mut self.art_requests_this_frame,
+        };
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, 56.0, track_count, |ui, row_range| {
@@ -5726,10 +5738,10 @@ impl MusicApp {
                     ui,
                     &theme,
                     language,
-                    &cache_dir,
-                    &self.playlists[playlist_index].tracks,
+                    tracks_slice,
                     current_source.as_ref(),
                     is_playing,
+                    &mut cover_loader,
                     row_range,
                 );
             });
@@ -6586,6 +6598,70 @@ struct PlaylistDetailActions {
     artist: Option<String>,
 }
 
+/// Загрузчик компактных обложек для видимых строк плейлиста (через общий
+/// фоновый воркер и ограниченный кэш текстур).
+struct PlaylistCoverLoader<'a> {
+    cache_dir: &'a Path,
+    art_cache: &'a HashMap<String, Option<TextureHandle>>,
+    art_pending: &'a mut HashSet<String>,
+    art_req_tx: &'a Sender<(String, PathBuf, Track, u32)>,
+    art_requests_this_frame: &'a mut usize,
+}
+
+impl PlaylistCoverLoader<'_> {
+    fn cover_for(&mut self, track: &Track) -> Option<TextureHandle> {
+        let size = covers::COVER_THUMB_SIZE;
+        let key = art_key_for(track, size);
+        if let Some(texture) = self.art_cache.get(&key) {
+            return texture.clone();
+        }
+        if self.art_pending.contains(&key) {
+            return None;
+        }
+        if *self.art_requests_this_frame >= MAX_ART_REQUESTS_PER_FRAME {
+            return None;
+        }
+        *self.art_requests_this_frame += 1;
+        self.art_pending.insert(key.clone());
+        let _ = self.art_req_tx.send((
+            key,
+            self.cache_dir.to_path_buf(),
+            track.clone(),
+            size,
+        ));
+        None
+    }
+}
+
+/// Маленькая квадратная обложка строки с острыми углами.
+fn paint_sharp_cover_rect(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    texture: Option<&TextureHandle>,
+    theme: &Theme,
+    placeholder: &str,
+    icon_size: f32,
+) {
+    if let Some(texture) = texture {
+        egui::Image::new(egui::load::SizedTexture::new(texture.id(), rect.size()))
+            .fit_to_exact_size(rect.size())
+            .rounding(Rounding::ZERO)
+            .paint_at(ui, rect);
+    } else {
+        ui.painter()
+            .rect_filled(rect, Rounding::ZERO, theme.active());
+        ui.painter()
+            .rect_stroke(rect, Rounding::ZERO, theme.border_stroke());
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            placeholder,
+            FontId::proportional(icon_size),
+            theme.text_muted,
+        );
+    }
+}
+
 fn paint_cover_rect(
     ui: &egui::Ui,
     rect: egui::Rect,
@@ -6636,10 +6712,10 @@ fn render_playlist_detail_rows(
     ui: &mut egui::Ui,
     theme: &Theme,
     language: Language,
-    cache_dir: &Path,
     tracks: &[Track],
     current_source: Option<&TrackSource>,
     _is_playing: bool,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
     visible_range: std::ops::Range<usize>,
 ) -> PlaylistDetailActions {
     let t = i18n::tr(language);
@@ -6651,7 +6727,8 @@ fn render_playlist_detail_rows(
             continue;
         };
         let selected = current_source.is_some_and(|source| source == &track.source);
-        let cached = cache::is_track_cached(cache_dir, track);
+        let cached = cache::is_track_cached(cover_loader.cache_dir, track);
+        let cover_texture = cover_loader.cover_for(track);
         let row_fill = if selected {
             theme.active()
         } else {
@@ -6682,37 +6759,66 @@ fn render_playlist_detail_rows(
                         let spacing = 6.0_f32;
                         ui.spacing_mut().item_spacing.x = spacing;
                         let row_width = ui.available_width();
-                        let controls_count = if cached { 7.0 } else { 6.0 };
-                        let fixed_controls_w = 42.0
-                            + 58.0
-                            + 92.0
-                            + 28.0 * 2.0
-                            + if cached { 132.0 } else { 0.0 }
-                            + 28.0;
+                        let drag_col_w = 28.0_f32;
+                        let cover_col_w = 36.0_f32;
+                        let handle_w = drag_col_w + spacing + cover_col_w;
+                        let duration_col_w = 45.0_f32;
+                        let play_col_w = 62.0_f32;
+                        let queue_col_w = 96.0_f32;
+                        let move_col_w = 28.0_f32;
+                        let cache_col_w = 132.0_f32;
+                        let remove_col_w = 28.0_f32;
+                        let controls_count = 7.0_f32;
+                        let fixed_controls_w = duration_col_w
+                            + play_col_w
+                            + queue_col_w
+                            + move_col_w * 2.0
+                            + cache_col_w
+                            + remove_col_w;
                         let title_w = (row_width
-                            - 28.0
+                            - handle_w
                             - fixed_controls_w
                             - spacing * (controls_count + 1.0))
                             .max(80.0);
                         let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
 
-                        // Хэндл перетаскивания — номер трека слева.
-                        ui.dnd_drag_source(
-                            ui.make_persistent_id(("playlist_track_drag", index)),
-                            index,
-                            |ui| {
-                                ui.add_sized(
-                                    [28.0, 30.0],
-                                    Label::new(
-                                        RichText::new(format!("{:02}", index + 1))
-                                            .size(13.0)
-                                            .strong()
-                                            .color(number_color),
-                                    )
-                                    .selectable(false),
-                                );
-                            },
+                        // Область перетаскивания: номер трека + обложка.
+                        let (handle_rect, handle_response) = ui.allocate_exact_size(
+                            egui::vec2(handle_w, 36.0),
+                            Sense::drag(),
                         );
+                        handle_response.dnd_set_drag_payload(index);
+                        if handle_response.dragged() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        }
+                        let source_index = index;
+                        let number_rect = egui::Rect::from_min_size(
+                            handle_rect.min,
+                            egui::vec2(drag_col_w, handle_rect.height()),
+                        );
+                        ui.painter().text(
+                            number_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{:02}", source_index + 1),
+                            FontId::proportional(13.0),
+                            number_color,
+                        );
+                        let cover_rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                handle_rect.left() + drag_col_w + spacing,
+                                handle_rect.center().y - cover_col_w * 0.5,
+                            ),
+                            egui::vec2(cover_col_w, cover_col_w),
+                        );
+                        paint_sharp_cover_rect(
+                            ui,
+                            cover_rect,
+                            cover_texture.as_ref(),
+                            theme,
+                            &artist_initials(&track.artist),
+                            12.0,
+                        );
+
                         ui.allocate_ui_with_layout(
                             egui::vec2(title_w, text_h),
                             Layout::top_down(Align::LEFT),
@@ -6749,7 +6855,7 @@ fn render_playlist_detail_rows(
                         );
 
                         ui.add_sized(
-                            [42.0, 30.0],
+                            [duration_col_w, 30.0],
                             Label::new(
                                 RichText::new(format_time(track.duration_secs))
                                     .size(13.0)
@@ -6764,7 +6870,7 @@ fn render_playlist_detail_rows(
                         .fill(theme.accent)
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([58.0, 28.0], play_button).clicked() {
+                        if ui.add_sized([play_col_w, 28.0], play_button).clicked() {
                             play_clicked = true;
                         }
 
@@ -6775,7 +6881,7 @@ fn render_playlist_detail_rows(
                         )
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([92.0, 28.0], queue_button).clicked() {
+                        if ui.add_sized([queue_col_w, 28.0], queue_button).clicked() {
                             queue_clicked = true;
                         }
 
@@ -6786,7 +6892,7 @@ fn render_playlist_detail_rows(
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui
                             .add_enabled_ui(index > 0, |ui| {
-                                ui.add_sized([28.0, 28.0], up_button)
+                                ui.add_sized([move_col_w, 28.0], up_button)
                             })
                             .inner
                             .clicked()
@@ -6801,7 +6907,7 @@ fn render_playlist_detail_rows(
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui
                             .add_enabled_ui(index + 1 < len, |ui| {
-                                ui.add_sized([28.0, 28.0], down_button)
+                                ui.add_sized([move_col_w, 28.0], down_button)
                             })
                             .inner
                             .clicked()
@@ -6809,6 +6915,7 @@ fn render_playlist_detail_rows(
                             down_clicked = true;
                         }
 
+                        // Колонка кэша фиксированной ширины даже без кнопки.
                         if cached {
                             let cache_button = Button::new(
                                 RichText::new(t.remove_from_cache)
@@ -6817,9 +6924,14 @@ fn render_playlist_detail_rows(
                             )
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(theme.radius_sm()));
-                            if ui.add_sized([132.0, 28.0], cache_button).clicked() {
+                            if ui.add_sized([cache_col_w, 28.0], cache_button).clicked() {
                                 cache_clicked = true;
                             }
+                        } else {
+                            let _ = ui.allocate_exact_size(
+                                egui::vec2(cache_col_w, 28.0),
+                                Sense::hover(),
+                            );
                         }
 
                         let remove_button = Button::new(
@@ -6828,7 +6940,7 @@ fn render_playlist_detail_rows(
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui
-                            .add_sized([28.0, 28.0], remove_button)
+                            .add_sized([remove_col_w, 28.0], remove_button)
                             .on_hover_text(t.remove_from_playlist)
                             .clicked()
                         {
@@ -6860,7 +6972,7 @@ fn render_playlist_detail_rows(
             }
         }
         if let Some(payload) = row_response.dnd_release_payload::<usize>() {
-            let dragged = *payload;
+            let source_index = *payload;
             let insert_at = pointer
                 .map(|pos| {
                     if pos.y < row_response.rect.center().y {
@@ -6871,11 +6983,11 @@ fn render_playlist_detail_rows(
                 })
                 .unwrap_or(index);
             let mut target = insert_at;
-            if dragged < target {
+            if source_index < target {
                 target -= 1;
             }
-            if dragged != target && target <= len {
-                actions.reorder = Some((dragged, target));
+            if source_index != target && target <= len {
+                actions.reorder = Some((source_index, target));
             }
         }
 

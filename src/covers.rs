@@ -224,6 +224,12 @@ pub fn load_cover_image(cache_dir: &Path, track: &Track) -> Option<ColorImage> {
     load_cover_image_sized(cache_dir, track, COVER_THUMB_SIZE)
 }
 
+/// Компактная обложка для строк списков (через существующий кэш/декодер).
+/// При отсутствии обложки UI рисует заглушку.
+pub fn get_cover_or_default(cache_dir: &Path, track: &Track) -> Option<ColorImage> {
+    load_cover_image_sized(cache_dir, track, COVER_THUMB_SIZE)
+}
+
 /// Загружает и декодирует только уже доступную локально обложку: тег локального
 /// файла или существующий файл в `{cache_dir}/covers/` (без сетевых запросов).
 #[allow(dead_code)]
