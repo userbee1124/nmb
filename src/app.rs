@@ -5289,8 +5289,12 @@ impl MusicApp {
         let t = i18n::tr(language);
         let mut back_clicked = false;
 
+        let back_label = t
+            .back
+            .trim_start_matches(|ch: char| ch == '←' || ch == ' ')
+            .trim();
         let back_button = Button::new(
-            RichText::new(t.back)
+            RichText::new(format!("< {back_label}"))
                 .size(13.0)
                 .color(theme.text_muted),
         )
@@ -5508,7 +5512,7 @@ impl MusicApp {
         let mut actions = PlaylistDetailActions::default();
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, 62.0, track_count, |ui, row_range| {
+            .show_rows(ui, 56.0, track_count, |ui, row_range| {
                 actions = render_playlist_detail_rows(
                     ui,
                     &theme,
@@ -5521,6 +5525,21 @@ impl MusicApp {
                 );
             });
 
+        if let Some((from, to)) = actions.reorder {
+            let mut changed = false;
+            if let Some(current) = self.playlists.get_mut(playlist_index) {
+                if from < current.tracks.len() && from != to {
+                    let track = current.tracks.remove(from);
+                    let insert_at = to.min(current.tracks.len());
+                    current.tracks.insert(insert_at, track);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_playlists();
+            }
+            return;
+        }
         if let Some(artist) = actions.artist {
             self.open_artist(artist, ui.ctx());
             return;
@@ -6352,6 +6371,7 @@ struct PlaylistDetailActions {
     queue: Option<usize>,
     move_up: Option<usize>,
     move_down: Option<usize>,
+    reorder: Option<(usize, usize)>,
     remove_from_cache: Option<usize>,
     remove: Option<usize>,
     artist: Option<String>,
@@ -6441,7 +6461,7 @@ fn render_playlist_detail_rows(
         let mut remove_clicked = false;
         let mut artist_clicked = false;
 
-        Frame::none()
+        let row_frame = Frame::none()
             .fill(row_fill)
             .rounding(Rounding::same(theme.radius_md()))
             .inner_margin(Margin::symmetric(14.0, 8.0))
@@ -6450,25 +6470,45 @@ fn render_playlist_detail_rows(
                     egui::vec2(ui.available_width(), 40.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add_sized(
-                            [28.0, 30.0],
-                            Label::new(
-                                RichText::new(format!("{:02}", index + 1))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(number_color),
-                            )
-                            .selectable(false),
-                        );
-
-                        let reserve = if cached { 490.0 } else { 352.0 };
-                        let title_w = (ui.available_width() - reserve).max(80.0);
+                        let spacing = 6.0_f32;
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        let row_width = ui.available_width();
+                        let controls_count = if cached { 7.0 } else { 6.0 };
+                        let fixed_controls_w = 42.0
+                            + 58.0
+                            + 92.0
+                            + 28.0 * 2.0
+                            + if cached { 132.0 } else { 0.0 }
+                            + 28.0;
+                        let title_w = (row_width
+                            - 28.0
+                            - fixed_controls_w
+                            - spacing * (controls_count + 1.0))
+                            .max(80.0);
                         let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
+
+                        // Хэндл перетаскивания — номер трека слева.
+                        ui.dnd_drag_source(
+                            ui.make_persistent_id(("playlist_track_drag", index)),
+                            index,
+                            |ui| {
+                                ui.add_sized(
+                                    [28.0, 30.0],
+                                    Label::new(
+                                        RichText::new(format!("{:02}", index + 1))
+                                            .size(13.0)
+                                            .strong()
+                                            .color(number_color),
+                                    )
+                                    .selectable(false),
+                                );
+                            },
+                        );
                         ui.allocate_ui_with_layout(
                             egui::vec2(title_w, text_h),
                             Layout::top_down(Align::LEFT),
                             |ui| {
+                                ui.set_width(title_w);
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.add(
                                     Label::new(
@@ -6531,7 +6571,7 @@ fn render_playlist_detail_rows(
                         }
 
                         let up_button = Button::new(
-                            RichText::new("↑").size(13.0).color(theme.text_muted),
+                            RichText::new("^").size(13.0).color(theme.text_muted),
                         )
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
@@ -6546,7 +6586,7 @@ fn render_playlist_detail_rows(
                         }
 
                         let down_button = Button::new(
-                            RichText::new("↓").size(13.0).color(theme.text_muted),
+                            RichText::new("v").size(13.0).color(theme.text_muted),
                         )
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
@@ -6588,6 +6628,47 @@ fn render_playlist_detail_rows(
                     },
                 );
             });
+
+        let row_response = row_frame.response;
+        let pointer = ui
+            .ctx()
+            .pointer_interact_pos()
+            .or_else(|| ui.ctx().input(|input| input.pointer.hover_pos()));
+        if let Some(pos) = pointer {
+            if row_response.contains_pointer()
+                && row_response.dnd_hover_payload::<usize>().is_some()
+            {
+                let line_y = if pos.y < row_response.rect.center().y {
+                    row_response.rect.top()
+                } else {
+                    row_response.rect.bottom()
+                };
+                ui.painter().hline(
+                    row_response.rect.x_range(),
+                    line_y,
+                    Stroke::new(2.0_f32, theme.accent),
+                );
+            }
+        }
+        if let Some(payload) = row_response.dnd_release_payload::<usize>() {
+            let dragged = *payload;
+            let insert_at = pointer
+                .map(|pos| {
+                    if pos.y < row_response.rect.center().y {
+                        index
+                    } else {
+                        index + 1
+                    }
+                })
+                .unwrap_or(index);
+            let mut target = insert_at;
+            if dragged < target {
+                target -= 1;
+            }
+            if dragged != target && target <= len {
+                actions.reorder = Some((dragged, target));
+            }
+        }
 
         if artist_clicked {
             actions.artist = Some(track.artist.clone());
