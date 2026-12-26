@@ -24,6 +24,7 @@ impl Language {
 pub struct Strings {
     // Вкладки
     pub tab_local: &'static str,
+    pub tab_home: &'static str,
     pub tab_youtube: &'static str,
     pub tab_soundcloud: &'static str,
     pub tab_queue: &'static str,
@@ -33,6 +34,7 @@ pub struct Strings {
 
     // Подсказки поиска
     pub search_local: &'static str,
+    pub search_home: &'static str,
     pub search_youtube: &'static str,
     pub search_soundcloud: &'static str,
     pub search_queue: &'static str,
@@ -200,6 +202,12 @@ pub struct Strings {
     pub artist: &'static str,
     /// Ничего не найдено.
     pub nothing_found: &'static str,
+    /// Кнопка обновления рекомендаций/поиска.
+    pub refresh: &'static str,
+    /// Заголовок рекомендаций на Home.
+    pub recommendations: &'static str,
+    /// Кнопка очистки строки поиска.
+    pub clear_search: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -208,6 +216,7 @@ pub fn tr(lang: Language) -> &'static Strings {
 
 static EN: Strings = Strings {
     tab_local: "Local",
+    tab_home: "Home",
     tab_youtube: "YouTube",
     tab_soundcloud: "SoundCloud",
     tab_queue: "Queue",
@@ -216,6 +225,7 @@ static EN: Strings = Strings {
     tab_settings: "Settings",
 
     search_local: "Search local library…",
+    search_home: "Search SoundCloud…",
     search_youtube: "Paste a YouTube link…",
     search_soundcloud: "Search SoundCloud…",
     search_queue: "Search queue…",
@@ -359,10 +369,14 @@ static EN: Strings = Strings {
     library: "Library",
     artist: "Artist",
     nothing_found: "Nothing found",
+    refresh: "Refresh",
+    recommendations: "Recommended",
+    clear_search: "Clear",
 };
 
 static RU: Strings = Strings {
     tab_local: "Локально",
+    tab_home: "Главная",
     tab_youtube: "YouTube",
     tab_soundcloud: "SoundCloud",
     tab_queue: "Очередь",
@@ -371,6 +385,7 @@ static RU: Strings = Strings {
     tab_settings: "Настройки",
 
     search_local: "Поиск в библиотеке…",
+    search_home: "Поиск в SoundCloud…",
     search_youtube: "Вставьте ссылку на YouTube…",
     search_soundcloud: "Поиск в SoundCloud…",
     search_queue: "Поиск в очереди…",
@@ -514,6 +529,9 @@ static RU: Strings = Strings {
     library: "Библиотека",
     artist: "Исполнитель",
     nothing_found: "Ничего не найдено",
+    refresh: "Обновить",
+    recommendations: "Рекомендации",
+    clear_search: "Очистить",
 };
 
 #[cfg(test)]
@@ -591,6 +609,11 @@ mod tests {
             assert!(!t.artist.is_empty());
             assert!(!t.nothing_found.is_empty());
             assert!(!t.online_load_failed.is_empty());
+            assert!(!t.tab_home.is_empty());
+            assert!(!t.search_home.is_empty());
+            assert!(!t.refresh.is_empty());
+            assert!(!t.recommendations.is_empty());
+            assert!(!t.clear_search.is_empty());
         }
     }
 }

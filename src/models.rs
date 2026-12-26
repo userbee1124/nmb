@@ -39,6 +39,7 @@ pub struct Track {
 pub enum Tab {
     #[default]
     Library,
+    Home,
     YouTube,
     SoundCloud,
     Queue,
@@ -59,6 +60,7 @@ impl Tab {
         let t = i18n::tr(lang);
         match self {
             Tab::Library => t.tab_local,
+            Tab::Home => t.tab_home,
             Tab::YouTube => t.tab_youtube,
             Tab::SoundCloud => t.tab_soundcloud,
             Tab::Queue => t.tab_queue,
@@ -79,6 +81,7 @@ impl Tab {
         let t = i18n::tr(lang);
         match self {
             Tab::Library => t.search_local,
+            Tab::Home => t.search_home,
             Tab::YouTube => t.search_youtube,
             Tab::SoundCloud => t.search_soundcloud,
             Tab::Queue => t.search_queue,

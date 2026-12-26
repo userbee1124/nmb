@@ -1,9 +1,18 @@
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use crate::models::{Track, TrackSource};
+
+/// Максимум записей в кэше рекомендаций.
+const RECOMMENDATION_CACHE_LIMIT: usize = 12;
+/// Сколько кандидатов тянем с SoundCloud для рекомендаций.
+const RECOMMENDATION_FETCH_LIMIT: usize = 30;
+/// Дефолтный запрос, если истории/сидов ещё нет.
+const DEFAULT_RECOMMENDATION_QUERY: &str = "electronic";
 
 fn is_yt_dlp_available() -> bool {
     let Some(path) = std::env::var_os("PATH") else {
@@ -215,6 +224,194 @@ pub fn download_to_cache(id: &str, url: &str, cache_dir: &Path) -> Result<PathBu
     Ok(target)
 }
 
+fn normalize_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Нормализованный ключ `artist + title` для дедупликации рекомендаций.
+pub fn track_dedup_key(track: &Track) -> String {
+    format!(
+        "{}|{}",
+        normalize_text(&track.artist),
+        normalize_text(&track.title)
+    )
+}
+
+fn recommendation_queries(seeds: &[String]) -> Vec<String> {
+    let mut queries = Vec::new();
+    let mut seen = HashSet::new();
+    for seed in seeds {
+        let seed = seed.trim();
+        if seed.is_empty() {
+            continue;
+        }
+        if seen.insert(normalize_text(seed)) {
+            queries.push(seed.to_owned());
+        }
+        if queries.len() >= 3 {
+            break;
+        }
+    }
+    if queries.is_empty() {
+        queries.push(DEFAULT_RECOMMENDATION_QUERY.to_owned());
+    }
+    queries
+}
+
+struct RecommendationCache {
+    entries: HashMap<String, Vec<Track>>,
+    order: VecDeque<String>,
+}
+
+fn recommendation_cache() -> &'static Mutex<RecommendationCache> {
+    static CACHE: OnceLock<Mutex<RecommendationCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(RecommendationCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+fn recommendation_cache_key(queries: &[String]) -> String {
+    queries
+        .iter()
+        .map(|query| normalize_text(query))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn recommendation_cache_get(key: &str) -> Option<Vec<Track>> {
+    let cache = recommendation_cache().lock().ok()?;
+    cache.entries.get(key).cloned()
+}
+
+fn recommendation_cache_put(key: String, tracks: Vec<Track>) {
+    let Ok(mut cache) = recommendation_cache().lock() else {
+        return;
+    };
+    if !cache.entries.contains_key(&key) {
+        cache.order.push_back(key.clone());
+    }
+    cache.entries.insert(key, tracks);
+    while cache.entries.len() > RECOMMENDATION_CACHE_LIMIT {
+        let Some(old) = cache.order.pop_front() else {
+            break;
+        };
+        cache.entries.remove(&old);
+    }
+}
+
+/// Сбрасывает кэш рекомендаций (используется при Refresh).
+pub fn clear_recommendation_cache() {
+    if let Ok(mut cache) = recommendation_cache().lock() {
+        cache.entries.clear();
+        cache.order.clear();
+    }
+}
+
+fn fetch_recommendation_candidates(
+    queries: &[String],
+    force_refresh: bool,
+) -> Result<Vec<Track>, String> {
+    let key = recommendation_cache_key(queries);
+    if !force_refresh {
+        if let Some(cached) = recommendation_cache_get(&key) {
+            return Ok(cached);
+        }
+    }
+
+    let mut candidates: Vec<Track> = Vec::new();
+    let mut last_error: Option<String> = None;
+    let mut any_ok = false;
+
+    for query in queries {
+        match search_tracks(query.clone(), RECOMMENDATION_FETCH_LIMIT) {
+            Ok(tracks) => {
+                any_ok = true;
+                candidates.extend(tracks);
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+
+    // Если по артистам/тегам ничего не нашлось, пробуем дефолтный непустой фид.
+    let has_default = queries
+        .iter()
+        .any(|query| normalize_text(query) == DEFAULT_RECOMMENDATION_QUERY);
+    if candidates.is_empty() && !has_default {
+        match search_tracks(
+            DEFAULT_RECOMMENDATION_QUERY.to_owned(),
+            RECOMMENDATION_FETCH_LIMIT,
+        ) {
+            Ok(tracks) => {
+                if !tracks.is_empty() {
+                    any_ok = true;
+                    candidates.extend(tracks);
+                }
+            }
+            Err(err) => {
+                if last_error.is_none() {
+                    last_error = Some(err);
+                }
+            }
+        }
+    }
+
+    if !any_ok && candidates.is_empty() {
+        return Err(last_error.unwrap_or_else(|| {
+            "Не удалось загрузить рекомендации SoundCloud".to_owned()
+        }));
+    }
+
+    let mut seen = HashSet::new();
+    candidates.retain(|track| seen.insert(track_dedup_key(track)));
+    candidates.truncate(RECOMMENDATION_FETCH_LIMIT);
+    recommendation_cache_put(key, candidates.clone());
+    Ok(candidates)
+}
+
+fn filter_recommendations(
+    candidates: Vec<Track>,
+    exclude_keys: &HashSet<String>,
+    limit: usize,
+) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for track in candidates {
+        let key = track_dedup_key(&track);
+        if exclude_keys.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        result.push(track);
+        if result.len() >= limit {
+            break;
+        }
+    }
+    result
+}
+
+/// Подбирает рекомендации SoundCloud по артистам-сидам (или дефолтный фид),
+/// исключая дубликаты и треки из `exclude_keys` (`artist|title`).
+pub fn recommendations(
+    seeds: &[String],
+    exclude_keys: &HashSet<String>,
+    limit: usize,
+    force_refresh: bool,
+) -> Result<Vec<Track>, String> {
+    let queries = recommendation_queries(seeds);
+    let candidates = fetch_recommendation_candidates(&queries, force_refresh)?;
+    Ok(filter_recommendations(
+        candidates,
+        exclude_keys,
+        limit.clamp(1, 50),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +461,61 @@ mod tests {
         assert_eq!(result, cached);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rec_track(id: &str, artist: &str, title: &str) -> Track {
+        Track {
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            duration_secs: 60,
+            source: TrackSource::SoundCloud {
+                id: id.to_owned(),
+                url: format!("https://soundcloud.com/{id}"),
+            },
+            cover_art: None,
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn recommendation_queries_dedupe_and_use_default() {
+        assert_eq!(recommendation_queries(&[]), vec!["electronic".to_owned()]);
+        let queries = recommendation_queries(&[
+            "  Artist One ".to_owned(),
+            "artist one".to_owned(),
+            "Artist Two".to_owned(),
+        ]);
+        assert_eq!(queries, vec!["Artist One".to_owned(), "Artist Two".to_owned()]);
+    }
+
+    #[test]
+    fn filter_recommendations_dedupes_and_excludes() {
+        let candidates = vec![
+            rec_track("1", "Artist", "Song"),
+            rec_track("2", " artist ", "song"),
+            rec_track("3", "Other", "Keep"),
+            rec_track("4", "Excluded", "Nope"),
+        ];
+        let mut exclude = HashSet::new();
+        exclude.insert(track_dedup_key(&rec_track("9", "Excluded", "Nope")));
+        let filtered = filter_recommendations(candidates, &exclude, 10);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].title, "Song");
+        assert_eq!(filtered[1].title, "Keep");
+    }
+
+    #[test]
+    fn recommendation_cache_is_bounded() {
+        clear_recommendation_cache();
+        for index in 0..(RECOMMENDATION_CACHE_LIMIT + 5) {
+            recommendation_cache_put(format!("k{index}"), Vec::new());
+        }
+        let cache = recommendation_cache().lock().unwrap();
+        assert_eq!(cache.entries.len(), RECOMMENDATION_CACHE_LIMIT);
+        assert!(!cache.entries.contains_key("k0"));
+        assert!(cache.entries.contains_key("k12"));
+        drop(cache);
+        clear_recommendation_cache();
     }
 }
 

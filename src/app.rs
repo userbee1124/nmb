@@ -293,6 +293,23 @@ pub struct MusicApp {
     sc_cache_status: Option<String>,
     sc_cache_request_id: u64,
 
+    // --- Home (SoundCloud): поиск и рекомендации ---
+    home_input: String,
+    home_results: Vec<Track>,
+    home_searching: bool,
+    home_status: Option<String>,
+    home_search_request_id: u64,
+    home_search_deadline: Option<Instant>,
+    home_search_tx: Sender<(u64, Result<Vec<Track>, String>)>,
+    home_search_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+    home_recommendations: Vec<Track>,
+    home_recs_loading: bool,
+    home_recs_error: Option<String>,
+    home_recs_loaded: bool,
+    home_recs_request_id: u64,
+    home_recs_tx: Sender<(u64, Result<Vec<Track>, String>)>,
+    home_recs_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+
     // --- Онлайн-данные артиста ---
     artist_online_cache: HashMap<String, ArtistOnlineData>,
     artist_online_order: VecDeque<String>,
@@ -376,6 +393,8 @@ impl MusicApp {
         let (yt_cache_tx, yt_cache_rx) = mpsc::channel();
         let (sc_search_tx, sc_search_rx) = mpsc::channel();
         let (sc_cache_tx, sc_cache_rx) = mpsc::channel();
+        let (home_search_tx, home_search_rx) = mpsc::channel();
+        let (home_recs_tx, home_recs_rx) = mpsc::channel();
         let (local_scan_tx, local_scan_rx) = mpsc::channel();
         let (cover_tx, cover_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
@@ -503,6 +522,21 @@ impl MusicApp {
             is_sc_caching: false,
             sc_cache_status: None,
             sc_cache_request_id: 0,
+            home_input: String::new(),
+            home_results: Vec::new(),
+            home_searching: false,
+            home_status: None,
+            home_search_request_id: 0,
+            home_search_deadline: None,
+            home_search_tx,
+            home_search_rx,
+            home_recommendations: Vec::new(),
+            home_recs_loading: false,
+            home_recs_error: None,
+            home_recs_loaded: false,
+            home_recs_request_id: 0,
+            home_recs_tx,
+            home_recs_rx,
             yt_input: String::new(),
             yt_results: Vec::new(),
             yt_related: Vec::new(),
@@ -879,6 +913,7 @@ impl MusicApp {
         let now = Instant::now();
         let mut yt_request = false;
         let mut sc_request = false;
+        let mut home_request = false;
         if let Some(deadline) = self.yt_search_deadline {
             if now >= deadline {
                 self.yt_search_deadline = None;
@@ -895,11 +930,22 @@ impl MusicApp {
                 ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
         }
+        if let Some(deadline) = self.home_search_deadline {
+            if now >= deadline {
+                self.home_search_deadline = None;
+                home_request = !self.home_input.trim().is_empty();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
         if yt_request {
             self.start_yt_search();
         }
         if sc_request {
             self.start_sc_search();
+        }
+        if home_request {
+            self.start_home_search();
         }
     }
 
@@ -1322,6 +1368,13 @@ impl MusicApp {
     fn fallback_tracks_for_advance(&self) -> Vec<Track> {
         match self.player.active_tab {
             Tab::Library => self.local_tracks.clone(),
+            Tab::Home => {
+                if self.home_input.trim().is_empty() {
+                    self.home_recommendations.clone()
+                } else {
+                    self.home_results.clone()
+                }
+            }
             Tab::YouTube => self.yt_results.clone(),
             Tab::SoundCloud => self.sc_results.clone(),
             Tab::Queue => Vec::new(),
@@ -1338,12 +1391,13 @@ impl MusicApp {
         self.player.shuffle.hash(&mut hasher);
         let tab_tag = match self.player.active_tab {
             Tab::Library => 0_u8,
-            Tab::YouTube => 1,
-            Tab::SoundCloud => 2,
-            Tab::Queue => 3,
-            Tab::Playlists => 4,
-            Tab::History => 5,
-            Tab::Settings => 6,
+            Tab::Home => 1,
+            Tab::YouTube => 2,
+            Tab::SoundCloud => 3,
+            Tab::Queue => 4,
+            Tab::Playlists => 5,
+            Tab::History => 6,
+            Tab::Settings => 7,
         };
         tab_tag.hash(&mut hasher);
         self.queue.len().hash(&mut hasher);
@@ -1585,6 +1639,7 @@ impl MusicApp {
     /// Переключает вкладку, сохраняя все введённые данные и списки треков.
     /// Сбрасывается только флаг редактирования поля вкладки, с которой ушли.
     fn switch_tab(&mut self, tab: Tab) {
+        let entering_home = tab == Tab::Home && self.player.active_tab != Tab::Home;
         if self.player.active_tab != tab {
             if let Some(active) = self.active_input_tab {
                 if active != tab {
@@ -1592,6 +1647,9 @@ impl MusicApp {
                 }
             }
             self.player.active_tab = tab;
+        }
+        if entering_home {
+            self.home_recs_loaded = false;
         }
         self.active_artist = None;
         self.artist_status = None;
@@ -1805,6 +1863,11 @@ impl MusicApp {
         // 2. Следующий трек из активного списка вкладки.
         let active_tracks = match self.player.active_tab {
             Tab::Library => Some(self.local_tracks.clone()),
+            Tab::Home => Some(if self.home_input.trim().is_empty() {
+                self.home_recommendations.clone()
+            } else {
+                self.home_results.clone()
+            }),
             Tab::YouTube => Some(self.yt_results.clone()),
             Tab::SoundCloud => Some(self.sc_results.clone()),
             Tab::Queue => None,
@@ -2480,6 +2543,7 @@ impl MusicApp {
                 ui.add_space(24.0);
 
                 for tab in [
+                    Tab::Home,
                     Tab::Library,
                     Tab::YouTube,
                     Tab::SoundCloud,
@@ -2623,6 +2687,7 @@ impl MusicApp {
 
                 match tab {
                     Tab::Library => self.library_tab_ui(ui),
+                    Tab::Home => self.home_tab_ui(ui),
                     Tab::YouTube => self.youtube_tab_ui(ui),
                     Tab::SoundCloud => self.soundcloud_tab_ui(ui),
                     Tab::Queue => self.queue_tab_ui(ui),
@@ -3957,6 +4022,400 @@ impl MusicApp {
             self.select_track_from(TrackList::SoundCloud, index);
         } else if let Some(index) = actions.queue {
             if let Some(track) = self.sc_results.get(index).cloned() {
+                if !self.queue.iter().any(|item| item.source == track.source) {
+                    self.queue.push(track);
+                }
+                self.queue_status = Some(t.status_added_to_queue.to_owned());
+            }
+        }
+    }
+
+    /// Артисты-сиды для рекомендаций Home: текущий/последний SoundCloud
+    /// и недавние/любимые артисты из истории и очереди.
+    fn home_recommendation_seeds(&self) -> Vec<String> {
+        let mut seeds = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(track) = self.current_track() {
+            if matches!(track.source, TrackSource::SoundCloud { .. }) {
+                push_unique_seed(&mut seeds, &mut seen, &track.artist);
+            }
+        }
+        for track in self.history.iter().rev() {
+            if matches!(track.source, TrackSource::SoundCloud { .. }) {
+                push_unique_seed(&mut seeds, &mut seen, &track.artist);
+                if seeds.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if seeds.len() < 3 {
+            for track in self.history.iter().rev() {
+                push_unique_seed(&mut seeds, &mut seen, &track.artist);
+                if seeds.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if seeds.len() < 3 {
+            for track in &self.queue {
+                if matches!(track.source, TrackSource::SoundCloud { .. }) {
+                    push_unique_seed(&mut seeds, &mut seen, &track.artist);
+                    if seeds.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        seeds.truncate(3);
+        seeds
+    }
+
+    /// Нормализованные ключи `artist|title` из библиотеки/очереди для исключения.
+    fn home_exclusion_keys(&self) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        for track in &self.local_tracks {
+            keys.insert(soundcloud::track_dedup_key(track));
+        }
+        for track in &self.queue {
+            keys.insert(soundcloud::track_dedup_key(track));
+        }
+        if let Some(track) = self.current_track() {
+            keys.insert(soundcloud::track_dedup_key(track));
+        }
+        keys
+    }
+
+    fn start_home_recommendations(&mut self, force: bool) {
+        if self.home_recs_loading && !force {
+            return;
+        }
+        self.home_recs_loaded = true;
+        self.home_recs_request_id = self.home_recs_request_id.wrapping_add(1);
+        let request_id = self.home_recs_request_id;
+        self.home_recs_loading = true;
+        self.home_recs_error = None;
+        let seeds = self.home_recommendation_seeds();
+        let excluded = self.home_exclusion_keys();
+        let tx = self.home_recs_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                soundcloud::recommendations(&seeds, &excluded, MAX_SEARCH_RESULTS, force);
+            let _ = tx.send((request_id, result));
+            repaint.request_repaint();
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn start_home_search(&mut self) {
+        let t = i18n::tr(self.config.language);
+        let query = self.home_input.trim().to_owned();
+        if query.is_empty() {
+            self.home_status = Some(t.status_empty_query.to_owned());
+            return;
+        }
+        if !youtube::is_yt_dlp_available() {
+            self.home_status = Some(t.status_ytdlp_missing.to_owned());
+            return;
+        }
+        self.home_search_deadline = None;
+        self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
+        let request_id = self.home_search_request_id;
+        self.home_searching = true;
+        self.home_results.clear();
+        self.home_status = Some(t.status_searching.to_owned());
+        let tx = self.home_search_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result = soundcloud::search_tracks(query, 20);
+            let _ = tx.send((request_id, result));
+            repaint.request_repaint();
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn drain_home_events(&mut self, ctx: &egui::Context) {
+        let mut received = false;
+        while let Ok((request_id, result)) = self.home_recs_rx.try_recv() {
+            if request_id != self.home_recs_request_id {
+                continue;
+            }
+            received = true;
+            self.home_recs_loading = false;
+            match result {
+                Ok(tracks) => {
+                    self.home_recommendations = tracks;
+                    self.home_recs_error = None;
+                }
+                Err(message) => {
+                    self.home_recs_error = Some(message);
+                }
+            }
+        }
+        while let Ok((request_id, result)) = self.home_search_rx.try_recv() {
+            if request_id != self.home_search_request_id {
+                continue;
+            }
+            received = true;
+            self.home_searching = false;
+            match result {
+                Ok(mut tracks) => {
+                    tracks.truncate(MAX_SEARCH_RESULTS);
+                    let count = tracks.len();
+                    self.home_results = tracks;
+                    self.home_status = Some(
+                        i18n::tr(self.config.language)
+                            .status_found
+                            .replace("{count}", &count.to_string()),
+                    );
+                }
+                Err(message) => {
+                    self.home_status = Some(message);
+                }
+            }
+        }
+        if received {
+            ctx.request_repaint();
+        }
+    }
+
+    fn home_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut home_theme = self.theme.clone();
+        // Home: строгая геометрия, острые углы у новых элементов.
+        home_theme.rounding = 0.0;
+        home_theme.button_rounding = 0.0;
+        home_theme.window_rounding = 0.0;
+        let language = self.config.language;
+        let t = i18n::tr(language);
+
+        if self.home_input.trim().is_empty()
+            && self.home_recommendations.is_empty()
+            && !self.home_recs_loading
+            && !self.home_recs_loaded
+        {
+            self.start_home_recommendations(false);
+        }
+
+        let response = tab_search_input(
+            ui,
+            &home_theme,
+            &mut self.home_input,
+            Tab::Home.search_hint_for(language),
+            &mut self.active_input_tab,
+            Tab::Home,
+        );
+        let submitted = ui.input(|input| input.key_pressed(egui::Key::Enter))
+            && (response.has_focus() || response.lost_focus());
+        if response.changed() {
+            if self.home_input.trim().is_empty() {
+                self.home_search_deadline = None;
+                self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
+                self.home_searching = false;
+                self.home_results.clear();
+                self.home_status = None;
+            } else {
+                let delay = Duration::from_millis(450);
+                self.home_search_deadline = Some(Instant::now() + delay);
+                ui.ctx().request_repaint_after(delay);
+            }
+        }
+
+        let mut clear_clicked = false;
+        let mut refresh_clicked = false;
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let clear_button = Button::new(
+                RichText::new("×")
+                    .size(14.0)
+                    .color(home_theme.text_muted),
+            )
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::ZERO);
+            if ui
+                .add(clear_button)
+                .on_hover_text(t.clear_search)
+                .clicked()
+            {
+                clear_clicked = true;
+            }
+            let refresh_button = Button::new(
+                RichText::new(t.refresh)
+                    .size(12.5)
+                    .color(home_theme.text_primary),
+            )
+            .fill(home_theme.surface)
+            .stroke(home_theme.border_stroke())
+            .rounding(Rounding::ZERO);
+            if ui.add(refresh_button).clicked() {
+                refresh_clicked = true;
+            }
+            if self.home_searching {
+                ui.add(
+                    Label::new(
+                        RichText::new(t.status_searching)
+                            .size(12.5)
+                            .color(home_theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+            } else if let Some(status) = self.home_status.clone().filter(|text| !text.is_empty())
+            {
+                ui.add(
+                    Label::new(
+                        RichText::new(status)
+                            .size(12.5)
+                            .color(home_theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+            }
+        });
+
+        if clear_clicked {
+            self.home_input.clear();
+            self.home_search_deadline = None;
+            self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
+            self.home_searching = false;
+            self.home_results.clear();
+            self.home_status = None;
+            if self.home_recommendations.is_empty()
+                && !self.home_recs_loading
+                && !self.home_recs_loaded
+            {
+                self.start_home_recommendations(false);
+            }
+        }
+        if submitted {
+            self.start_home_search();
+        }
+        if refresh_clicked {
+            if self.home_input.trim().is_empty() {
+                self.start_home_recommendations(true);
+            } else {
+                self.start_home_search();
+            }
+        }
+        ui.add_space(12.0);
+
+        let showing_recommendations = self.home_input.trim().is_empty();
+        if showing_recommendations {
+            ui.add(
+                Label::new(
+                    RichText::new(t.recommendations)
+                        .size(16.0)
+                        .strong()
+                        .color(home_theme.text_primary),
+                )
+                .selectable(false),
+            );
+            ui.add_space(6.0);
+            if self.home_recs_loading && self.home_recommendations.is_empty() {
+                ui.add(
+                    Label::new(
+                        RichText::new(t.loading_online_tracks)
+                            .size(13.0)
+                            .color(home_theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+            } else if self.home_recs_error.is_some() && self.home_recommendations.is_empty() {
+                let message = self
+                    .home_recs_error
+                    .clone()
+                    .unwrap_or_else(|| t.no_online_tracks.to_owned());
+                ui.add(
+                    Label::new(
+                        RichText::new(message)
+                            .size(13.0)
+                            .color(home_theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+            } else if self.home_recommendations.is_empty() {
+                empty_state(ui, t.no_online_tracks);
+            }
+        } else if self.home_results.is_empty() {
+            if self.home_searching {
+                empty_state(ui, t.status_searching);
+            } else if let Some(status) = self.home_status.clone().filter(|text| !text.is_empty())
+            {
+                empty_state(ui, &status);
+            } else {
+                empty_state(ui, t.nothing_found);
+            }
+            return;
+        }
+
+        let list_is_empty = if showing_recommendations {
+            self.home_recommendations.is_empty()
+        } else {
+            self.home_results.is_empty()
+        };
+        if list_is_empty {
+            return;
+        }
+
+        let current_source = self.current_track().map(|track| track.source.clone());
+        let is_playing = self.player.is_playing;
+        let cache_dir = self.config.cache_dir();
+        let mut actions = RowActions::default();
+        let tracks: &[Track] = if showing_recommendations {
+            &self.home_recommendations
+        } else {
+            &self.home_results
+        };
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                actions = render_soundcloud_rows(
+                    ui,
+                    &home_theme,
+                    language,
+                    &cache_dir,
+                    tracks,
+                    current_source.as_ref(),
+                    is_playing,
+                );
+            });
+
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
+        if let Some(index) = actions.remove_from_cache {
+            let track = if showing_recommendations {
+                self.home_recommendations.get(index).cloned()
+            } else {
+                self.home_results.get(index).cloned()
+            };
+            if let Some(track) = track {
+                let status = self.remove_cached_track(&track);
+                self.home_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
+            let track = if showing_recommendations {
+                self.home_recommendations.get(index).cloned()
+            } else {
+                self.home_results.get(index).cloned()
+            };
+            if let Some(track) = track {
+                self.playlist_add_track = Some(track);
+            }
+        } else if let Some(index) = actions.play {
+            let list = if showing_recommendations {
+                self.home_recommendations.clone()
+            } else {
+                self.home_results.clone()
+            };
+            self.play_track_from_vec(list, index);
+        } else if let Some(index) = actions.queue {
+            let track = if showing_recommendations {
+                self.home_recommendations.get(index).cloned()
+            } else {
+                self.home_results.get(index).cloned()
+            };
+            if let Some(track) = track {
                 if !self.queue.iter().any(|item| item.source == track.source) {
                     self.queue.push(track);
                 }
@@ -6452,6 +6911,7 @@ impl eframe::App for MusicApp {
         self.drain_yt_events();
         self.drain_yt_cache();
         self.drain_sc_events();
+        self.drain_home_events(ctx);
         self.drain_lyrics_events(ctx);
         self.drain_art(ctx);
         self.drain_artist_online(ctx);
@@ -6636,6 +7096,17 @@ fn track_identity(track: &Track) -> String {
 }
 
 /// Нормализует имя артиста: нижний регистр и одиночные пробелы.
+fn push_unique_seed(seeds: &mut Vec<String>, seen: &mut HashSet<String>, artist: &str) {
+    let trimmed = artist.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = normalize_artist_token(trimmed);
+    if seen.insert(key) {
+        seeds.push(trimmed.to_owned());
+    }
+}
+
 fn normalize_artist_token(value: &str) -> String {
     value
         .split_whitespace()
