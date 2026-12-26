@@ -23,6 +23,16 @@ fn default_max_cache_mb() -> u64 {
         .unwrap_or(DEFAULT_YOUTUBE_CACHE_MAX_MB)
 }
 
+/// Режим передачи cookies для YouTube (значения самих cookies не хранятся).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum YoutubeCookiesMode {
+    #[default]
+    Off,
+    File,
+    Browser,
+}
+
 /// Настройки приложения, сохраняемые в `config.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -35,9 +45,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub repeat_one: bool,
     #[serde(default)]
+    pub cookies_mode: YoutubeCookiesMode,
+    #[serde(default)]
     pub cookies_browser: Option<String>,
     #[serde(default)]
-    pub cookies_file: Option<PathBuf>,
+    pub cookies_file: Option<String>,
     #[serde(default = "default_max_cache_mb")]
     pub max_cache_mb: u64,
     #[serde(default)]
@@ -72,6 +84,7 @@ impl Default for AppConfig {
             volume: default_volume(),
             shuffle: false,
             repeat_one: false,
+            cookies_mode: YoutubeCookiesMode::Off,
             cookies_browser: None,
             cookies_file: None,
             max_cache_mb: default_max_cache_mb(),
@@ -137,5 +150,21 @@ mod tests {
         assert!(!custom.sidebar_show_home);
         assert!(!custom.sidebar_show_queue);
         assert!(custom.sidebar_show_library);
+
+        assert_eq!(legacy.cookies_mode, YoutubeCookiesMode::Off);
+        let legacy_cookies: AppConfig = serde_json::from_str(
+            r#"{"cookies_browser":"firefox","cookies_file":"/tmp/cookies.txt"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_cookies.cookies_mode, YoutubeCookiesMode::Off);
+        assert_eq!(legacy_cookies.cookies_browser.as_deref(), Some("firefox"));
+        assert_eq!(legacy_cookies.cookies_file.as_deref(), Some("/tmp/cookies.txt"));
+        let file_mode: AppConfig = serde_json::from_str(
+            r#"{"cookies_mode":"file","cookies_file":"/tmp/cookies.txt"}"#,
+        )
+        .unwrap();
+        assert_eq!(file_mode.cookies_mode, YoutubeCookiesMode::File);
+        let serialized = serde_json::to_string(&file_mode).unwrap();
+        assert!(serialized.contains("\"cookies_mode\":\"file\""));
     }
 }

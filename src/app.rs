@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent, AudioStatus};
 use crate::cache;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, YoutubeCookiesMode};
 use crate::covers;
 use crate::i18n::{self, Language};
 use crate::lyrics;
@@ -346,10 +346,6 @@ pub struct MusicApp {
     pending_resolves: usize,
 
     // --- Настройки YouTube (cookies / авторизация) ---
-    /// Использовать cookies из браузера (None, "firefox", "chrome", "brave", "edge")
-    cookies_browser: Option<String>,
-    /// Путь к файлу cookies.txt
-    cookies_file: Option<PathBuf>,
     /// Fallback-клиент для yt-dlp
     player_client_fallback: bool,
 
@@ -425,8 +421,6 @@ impl MusicApp {
             });
         }
 
-        let cookies_browser = config.cookies_browser.clone();
-        let cookies_file = config.cookies_file.clone();
         let cache_base = config.cache_dir();
         let cache_sc_bytes = cache::dir_size_bytes(&cache::soundcloud_dir(&cache_base));
         let cache_yt_bytes = cache::dir_size_bytes(&cache::youtube_dir(&cache_base));
@@ -555,8 +549,6 @@ impl MusicApp {
             yt_resolve_rx,
             related_request_id: 0,
             pending_resolves: 0,
-            cookies_browser,
-            cookies_file,
             player_client_fallback: false,
             egui_ctx: ctx,
             playback_shared,
@@ -1173,8 +1165,6 @@ impl MusicApp {
         self.config.volume = self.player.volume;
         self.config.shuffle = self.player.shuffle;
         self.config.repeat_one = self.player.repeat_one;
-        self.config.cookies_browser = self.cookies_browser.clone();
-        self.config.cookies_file = self.cookies_file.clone();
         self.config.theme = self.theme.clone();
         if let Err(err) = storage::save_config(&self.config) {
             eprintln!("[nmb] не удалось сохранить настройки: {err}");
@@ -1400,6 +1390,14 @@ impl MusicApp {
             Tab::Settings => 7,
         };
         tab_tag.hash(&mut hasher);
+        match self.config.cookies_mode {
+            YoutubeCookiesMode::Off => 0_u8,
+            YoutubeCookiesMode::File => 1,
+            YoutubeCookiesMode::Browser => 2,
+        }
+        .hash(&mut hasher);
+        self.config.cookies_file.hash(&mut hasher);
+        self.config.cookies_browser.hash(&mut hasher);
         self.queue.len().hash(&mut hasher);
         if let Some(first) = self.queue.first() {
             hash_track_identity(first, &mut hasher);
@@ -1461,6 +1459,7 @@ impl MusicApp {
                 return;
             }
         }
+        let cookies = self.yt_cookies();
         let snapshot = PlaybackShared {
             signature,
             user_seq: 0,
@@ -1471,8 +1470,8 @@ impl MusicApp {
             fallback_tracks: self.fallback_tracks_for_advance(),
             playlist: self.player.playlist.clone(),
             current_index: self.player.current_track,
-            cookies_browser: self.cookies_browser.clone(),
-            cookies_file: self.cookies_file.clone(),
+            cookies_browser: cookies.cookies_browser,
+            cookies_file: cookies.cookies_file,
             player_client_fallback: self.player_client_fallback,
             youtube_cache_dir: self.config.youtube_cache_dir(),
             soundcloud_cache_root: self.config.soundcloud_cache_root(),
@@ -1696,9 +1695,30 @@ impl MusicApp {
     }
 
     fn yt_cookies(&self) -> youtube::YtDlpCookies {
+        let (cookies_browser, cookies_file) = match self.config.cookies_mode {
+            YoutubeCookiesMode::Off => (None, None),
+            YoutubeCookiesMode::File => (
+                None,
+                self.config
+                    .cookies_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from),
+            ),
+            YoutubeCookiesMode::Browser => (
+                self.config
+                    .cookies_browser
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|browser| !browser.is_empty())
+                    .map(str::to_owned),
+                None,
+            ),
+        };
         youtube::YtDlpCookies {
-            cookies_browser: self.cookies_browser.clone(),
-            cookies_file: self.cookies_file.clone(),
+            cookies_browser,
+            cookies_file,
             player_client_fallback: self.player_client_fallback,
         }
     }
@@ -4667,6 +4687,131 @@ impl MusicApp {
             self.media_keys.sync_enabled(media_keys_enabled, ui.ctx());
             self.persist_config();
         }
+
+        // --- YouTube Cookies: режим и путь/браузер (сами cookies не храним) ---
+        settings_section_header(ui, &theme, t.cookies);
+        let mut cookies_mode = self.config.cookies_mode;
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [260.0, 24.0],
+                Label::new(
+                    RichText::new(t.cookies)
+                        .size(13.0)
+                        .color(theme.text_primary),
+                )
+                .selectable(false),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.selectable_value(
+                    &mut cookies_mode,
+                    YoutubeCookiesMode::Browser,
+                    t.cookies_mode_browser,
+                );
+                ui.selectable_value(
+                    &mut cookies_mode,
+                    YoutubeCookiesMode::File,
+                    t.cookies_mode_file,
+                );
+                ui.selectable_value(
+                    &mut cookies_mode,
+                    YoutubeCookiesMode::Off,
+                    t.cookies_mode_off,
+                );
+            });
+        });
+        if cookies_mode != self.config.cookies_mode {
+            self.config.cookies_mode = cookies_mode;
+            self.persist_config();
+        }
+
+        let mut cookies_file = self.config.cookies_file.clone().unwrap_or_default();
+        let mut cookies_file_changed = false;
+        if self.config.cookies_mode == YoutubeCookiesMode::File {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [260.0, 24.0],
+                    Label::new(
+                        RichText::new(t.cookies_file)
+                            .size(13.0)
+                            .color(theme.text_primary),
+                    )
+                    .selectable(false),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let response = ui.add(
+                        TextEdit::singleline(&mut cookies_file)
+                            .hint_text("/home/user/cookies.txt")
+                            .desired_width(260.0)
+                            .text_color(theme.text_primary),
+                    );
+                    cookies_file_changed = response.changed();
+                });
+            });
+            let trimmed = cookies_file.trim();
+            let file_exists = !trimmed.is_empty() && std::path::Path::new(trimmed).is_file();
+            if !file_exists {
+                ui.add(
+                    Label::new(
+                        RichText::new(t.cookies_file_missing)
+                            .size(11.5)
+                            .color(theme.danger),
+                    )
+                    .selectable(false),
+                );
+            }
+        }
+        if cookies_file_changed {
+            let trimmed = cookies_file.trim();
+            self.config.cookies_file = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+            self.persist_config();
+        }
+
+        let mut cookies_browser = self.config.cookies_browser.clone().unwrap_or_default();
+        let mut cookies_browser_changed = false;
+        if self.config.cookies_mode == YoutubeCookiesMode::Browser {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [260.0, 24.0],
+                    Label::new(
+                        RichText::new(t.cookies_browser)
+                            .size(13.0)
+                            .color(theme.text_primary),
+                    )
+                    .selectable(false),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let response = ui.add(
+                        TextEdit::singleline(&mut cookies_browser)
+                            .hint_text("firefox / firefox:default")
+                            .desired_width(260.0)
+                            .text_color(theme.text_primary),
+                    );
+                    cookies_browser_changed = response.changed();
+                });
+            });
+        }
+        if cookies_browser_changed {
+            let trimmed = cookies_browser.trim();
+            self.config.cookies_browser = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+            self.persist_config();
+        }
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                RichText::new(t.cookies_hint)
+                    .size(11.5)
+                    .color(theme.text_muted),
+            )
+            .selectable(false),
+        );
 
         // --- Appearance: темы и редактор ---
         settings_section_header(ui, &theme, t.appearance);

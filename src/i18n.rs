@@ -122,6 +122,11 @@ pub struct Strings {
     pub cookies: &'static str,
     pub cookies_browser: &'static str,
     pub cookies_file: &'static str,
+    pub cookies_mode_off: &'static str,
+    pub cookies_mode_file: &'static str,
+    pub cookies_mode_browser: &'static str,
+    pub cookies_file_missing: &'static str,
+    pub cookies_hint: &'static str,
 
     // Статусы, подсказки и ошибки
     pub error: &'static str,
@@ -317,6 +322,11 @@ static EN: Strings = Strings {
     cookies: "Cookies",
     cookies_browser: "Cookies from browser",
     cookies_file: "Cookies file",
+    cookies_mode_off: "Off",
+    cookies_mode_file: "File",
+    cookies_mode_browser: "Browser",
+    cookies_file_missing: "File not found",
+    cookies_hint: "Use a separate or incognito account and keep yt-dlp up to date.",
 
     error: "Error",
     error_audio_stream_ended: "Audio stream ended",
@@ -480,6 +490,11 @@ static RU: Strings = Strings {
     cookies: "Cookies",
     cookies_browser: "Cookies из браузера",
     cookies_file: "Файл cookies",
+    cookies_mode_off: "Выкл",
+    cookies_mode_file: "Файл",
+    cookies_mode_browser: "Браузер",
+    cookies_file_missing: "Файл не найден",
+    cookies_hint: "Используйте отдельный или инкогнито-аккаунт и обновляйте yt-dlp.",
 
     error: "Ошибка",
     error_audio_stream_ended: "Аудио-поток завершён",
@@ -629,6 +644,11 @@ mod tests {
             assert!(!t.appearance.is_empty());
             assert!(!t.sidebar.is_empty());
             assert!(!t.audio_behavior.is_empty());
+            assert!(!t.cookies_mode_off.is_empty());
+            assert!(!t.cookies_mode_file.is_empty());
+            assert!(!t.cookies_mode_browser.is_empty());
+            assert!(!t.cookies_file_missing.is_empty());
+            assert!(!t.cookies_hint.is_empty());
         }
     }
 }

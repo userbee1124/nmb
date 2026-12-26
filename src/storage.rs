@@ -94,7 +94,8 @@ fn load_config_from(dir: &Path) -> AppConfig {
         .filter(|browser| !browser.is_empty());
     config.cookies_file = config
         .cookies_file
-        .filter(|path| !path.as_os_str().is_empty());
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty());
     config.theme.sanitize();
     for theme in &mut config.custom_themes {
         theme.sanitize();
@@ -207,7 +208,7 @@ mod tests {
             shuffle: true,
             repeat_one: true,
             cookies_browser: Some("firefox".to_owned()),
-            cookies_file: Some(PathBuf::from("/tmp/cookies.txt")),
+            cookies_file: Some("/tmp/cookies.txt".to_owned()),
             max_cache_mb: 128,
             theme: crate::theme::Theme::midnight(),
             custom_themes: vec![crate::theme::Theme {

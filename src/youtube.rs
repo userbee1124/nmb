@@ -79,8 +79,12 @@ fn cookie_source_description(cookies: &YtDlpCookies) -> String {
 
     if let Some(path) = cookies.cookies_file.as_ref() {
         let path_text = path.to_string_lossy();
-        if !path.as_os_str().is_empty() && !path_text.trim().is_empty() && path.is_file() {
-            sources.push(format!("файл cookies ({})", path.display()));
+        if !path.as_os_str().is_empty() && !path_text.trim().is_empty() {
+            if path.is_file() {
+                sources.push(format!("файл cookies ({})", path.display()));
+            } else {
+                sources.push(format!("файл cookies не найден ({})", path.display()));
+            }
         }
     }
 
@@ -97,35 +101,101 @@ fn cookie_source_description(cookies: &YtDlpCookies) -> String {
     }
 }
 
+fn has_configured_cookies(cookies: &YtDlpCookies) -> bool {
+    let file_ok = cookies
+        .cookies_file
+        .as_ref()
+        .map(|path| {
+            let text = path.to_string_lossy();
+            !path.as_os_str().is_empty() && !text.trim().is_empty() && path.is_file()
+        })
+        .unwrap_or(false);
+    let browser_ok = cookies
+        .cookies_browser
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|browser| !browser.is_empty());
+    file_ok || browser_ok
+}
+
+fn cookieless(cookies: &YtDlpCookies) -> YtDlpCookies {
+    YtDlpCookies {
+        cookies_browser: None,
+        cookies_file: None,
+        player_client_fallback: cookies.player_client_fallback,
+    }
+}
+
 fn is_bot_check(stderr: &str) -> bool {
     stderr.contains("Sign in to confirm you're not a bot")
+}
+
+fn is_access_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    is_bot_check(stderr)
+        || lower.contains("not a bot")
+        || lower.contains("http error 403")
+        || lower.contains("403: forbidden")
+        || lower.contains("access denied")
+        || lower.contains("login required")
+        || lower.contains("sign in to confirm")
+        || lower.contains("private video")
+        || lower.contains("is private")
+        || lower.contains("members-only")
+        || lower.contains("age-restricted")
+}
+
+fn is_invalid_cookies_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "cookies are no longer valid",
+        "invalid cookies",
+        "cookies file",
+        "cookie file",
+        "does not look like a netscape format",
+        "failed to decrypt",
+        "could not decrypt",
+        "unable to open cookie database",
+        "failed to open cookies",
+        "failed to load cookies",
+        "no cookies found",
+        "could not find cookies",
+        "cookies for the authentication",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn format_expired_cookies_error(cookies: &YtDlpCookies) -> String {
+    format!(
+        "Cookies YouTube протухли или невалидны ({}). Обновите cookies.txt, переавторизуйтесь в браузере \
+         или выберите другой режим cookies в Настройках. Также обновите yt-dlp (`yt-dlp -U`).",
+        cookie_source_description(cookies)
+    )
 }
 
 fn format_yt_dlp_failure(
     cookies: &YtDlpCookies,
     status: std::process::ExitStatus,
     stderr_all: &str,
-    attempted_fallbacks: usize,
-    bot_check: bool,
+    used_cookies: bool,
 ) -> String {
     let stderr = stderr_all.trim();
-    let mut message = if bot_check {
+    let mut message = if is_invalid_cookies_error(stderr) {
+        format_expired_cookies_error(cookies)
+    } else if is_bot_check(stderr) || is_access_error(stderr) {
         let cookies_label = cookie_source_description(cookies);
-        let fallback_note = if attempted_fallbacks > 0 {
-            let tried = PLAYER_CLIENT_FALLBACKS
-                .iter()
-                .take(attempted_fallbacks)
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("; также пробовались extractor_args: {tried}")
+        let attempt_note = if used_cookies {
+            "Повтор с cookies также не помог"
+        } else if has_configured_cookies(cookies) {
+            "Повтор с cookies не выполнялся"
         } else {
-            "; extractor_args fallback не применялся".to_owned()
+            "Cookies не настроены"
         };
         format!(
-            "yt-dlp: Sign in to confirm you're not a bot. Способ cookies: {cookies_label}{fallback_note}. \
-             Обновите yt-dlp командой `yt-dlp -U` или задайте cookies в настройках вкладки YouTube \
-             (браузер / cookies.txt)."
+            "yt-dlp: YouTube ограничил доступ (bot-check/403). {attempt_note}. Способ cookies: {cookies_label}. \
+             Обновите yt-dlp командой `yt-dlp -U`, задайте cookies в Настройках (cookies.txt или браузер) \
+             и используйте отдельный или инкогнито-аккаунт."
         )
     } else {
         format!("yt-dlp завершился с ошибкой ({status})")
@@ -140,21 +210,17 @@ fn format_yt_dlp_failure(
     message
 }
 
-/// Запускает `yt-dlp` общим путём с cookies и retry только при bot check.
+/// Запускает `yt-dlp`: сначала без cookies; при bot-check/403 и настроенных
+/// cookies делает ровно один повтор с ними.
 fn run_yt_dlp_output(cookies: &YtDlpCookies, args: &[&str]) -> Result<Output, String> {
     if !is_yt_dlp_available() {
         return Err("yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned());
     }
 
-    let total_attempts = 1 + PLAYER_CLIENT_FALLBACKS.len();
-    for attempt in 0..total_attempts {
-        let extractor_args = attempt
-            .checked_sub(1)
-            .map(|fallback_index| PLAYER_CLIENT_FALLBACKS[fallback_index]);
-        let full_args = build_yt_dlp_args_with_extractor(cookies, args, extractor_args);
+    let run = |attempt_cookies: &YtDlpCookies| -> Result<Output, String> {
+        let full_args = build_yt_dlp_args(attempt_cookies, args);
         eprintln!("[yt-dlp] команда: yt-dlp {}", full_args.join(" "));
-
-        let output = Command::new("yt-dlp")
+        Command::new("yt-dlp")
             .args(&full_args)
             .output()
             .map_err(|err| {
@@ -163,39 +229,51 @@ fn run_yt_dlp_output(cookies: &YtDlpCookies, args: &[&str]) -> Result<Output, St
                 } else {
                     format!("Не удалось запустить yt-dlp: {err}")
                 }
-            })?;
+            })
+    };
 
-        if output.status.success() {
-            return Ok(output);
-        }
+    let first = run(&cookieless(cookies))?;
+    if first.status.success() {
+        return Ok(first);
+    }
+    let first_stderr = String::from_utf8_lossy(&first.stderr).into_owned();
+    eprintln!(
+        "[yt-dlp] ошибка выхода ({}, code={:?}); stderr:\n{}",
+        first.status,
+        first.status.code(),
+        first_stderr
+    );
 
-        let stderr_all = String::from_utf8_lossy(&output.stderr).into_owned();
+    if is_access_error(first_stderr.trim()) && has_configured_cookies(cookies) {
         eprintln!(
-            "[yt-dlp] ошибка выхода ({}, code={:?}); stderr:\n{}",
-            output.status,
-            output.status.code(),
-            stderr_all
+            "[yt-dlp] доступ ограничен без cookies, повторяю 1 раз с cookies: {}",
+            cookie_source_description(cookies)
         );
-
-        let bot_check = is_bot_check(stderr_all.trim());
-        if bot_check && attempt + 1 < total_attempts {
-            let next_fallback = PLAYER_CLIENT_FALLBACKS[attempt];
-            eprintln!(
-                "[yt-dlp] bot check, повторяю с extractor_args: {next_fallback}"
-            );
-            continue;
+        let second = run(cookies)?;
+        if second.status.success() {
+            return Ok(second);
         }
-
+        let second_stderr = String::from_utf8_lossy(&second.stderr).into_owned();
+        eprintln!(
+            "[yt-dlp] ошибка выхода с cookies ({}, code={:?}); stderr:\n{}",
+            second.status,
+            second.status.code(),
+            second_stderr
+        );
         return Err(format_yt_dlp_failure(
             cookies,
-            output.status,
-            &stderr_all,
-            attempt,
-            bot_check,
+            second.status,
+            &second_stderr,
+            true,
         ));
     }
 
-    unreachable!("цикл попыток yt-dlp всегда возвращает результат")
+    Err(format_yt_dlp_failure(
+        cookies,
+        first.status,
+        &first_stderr,
+        false,
+    ))
 }
 
 /// Проверяет, есть ли исполняемый файл `yt-dlp` в `PATH`.
@@ -289,6 +367,10 @@ fn run_yt_dlp(cookies: &YtDlpCookies, args: &[&str]) -> Result<String, String> {
     let output = run_yt_dlp_output(cookies, args)?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_invalid_cookies_error(&stderr) {
+            return Err(format_expired_cookies_error(cookies));
+        }
         return Err("yt-dlp вернул пустой ответ".to_owned());
     }
     Ok(stdout)
@@ -386,6 +468,13 @@ pub fn search_tracks(
     let mut tracks =
         parse_tracks(&json).map_err(|err| format!("Ошибка поиска YouTube (ytsearch): {err}"))?;
     tracks.truncate(limit);
+    if tracks.is_empty() {
+        return Err(
+            "YouTube не вернул результатов. Проверьте подключение, обновите yt-dlp (`yt-dlp -U`) \
+             или проверьте cookies в Настройках (возможно, они устарели)."
+                .to_owned(),
+        );
+    }
     Ok(tracks)
 }
 
@@ -758,6 +847,59 @@ mod tests {
         let args = build_yt_dlp_args(&c, &[]);
         assert!(!args.iter().any(|arg| arg == "--cookies"));
         assert!(!args.iter().any(|arg| arg == "--cookies-from-browser"));
+    }
+
+    #[test]
+    fn access_errors_and_expired_cookies_are_detected() {
+        assert!(is_access_error("ERROR: Sign in to confirm you're not a bot"));
+        assert!(is_access_error("ERROR: HTTP Error 403: Forbidden"));
+        assert!(is_access_error("This video is private"));
+        assert!(!is_access_error("ERROR: Video unavailable in your country maybe?")); // control unrelated phrase
+        assert!(is_invalid_cookies_error(
+            "ERROR: cookies are no longer valid (expired)"
+        ));
+        assert!(is_invalid_cookies_error(
+            "ERROR: does not look like a Netscape format cookies file"
+        ));
+        assert!(!is_invalid_cookies_error("ERROR: Video unavailable"));
+    }
+
+    #[test]
+    fn cookie_fallback_config_is_detected_safely() {
+        let none = YtDlpCookies::default();
+        assert!(!has_configured_cookies(&none));
+
+        let browser = YtDlpCookies {
+            cookies_browser: Some(" firefox ".to_owned()),
+            ..Default::default()
+        };
+        assert!(has_configured_cookies(&browser));
+
+        let missing = YtDlpCookies {
+            cookies_file: Some(PathBuf::from("/definitely/not/here/cookies.txt")),
+            ..Default::default()
+        };
+        assert!(!has_configured_cookies(&missing));
+
+        let dir = std::env::temp_dir().join(format!(
+            "nmb-youtube-cookies-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cookies.txt");
+        std::fs::write(&file, b"# Netscape HTTP Cookie File\n").unwrap();
+        let file_cookies = YtDlpCookies {
+            cookies_file: Some(file.clone()),
+            ..Default::default()
+        };
+        assert!(has_configured_cookies(&file_cookies));
+        let args = build_yt_dlp_args(&file_cookies, &[]);
+        let file_text = file.to_string_lossy().into_owned();
+        assert!(args.iter().any(|arg| arg == "--cookies"));
+        assert!(args.iter().any(|arg| arg == &file_text));
+        assert!(format_expired_cookies_error(&file_cookies).contains("протухли"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
