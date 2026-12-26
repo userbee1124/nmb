@@ -1,11 +1,38 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+
+/// Потокобезопасный статус аудио-движка для фонового вотчера окончания трека.
+#[derive(Default)]
+pub struct AudioStatus {
+    natural_finish_count: AtomicU64,
+    natural_finish_seq: AtomicU64,
+    playback_seq: AtomicU64,
+}
+
+impl AudioStatus {
+    /// Сколько раз трек естественно завершился (без ошибок/ручного стопа).
+    pub fn natural_finish_count(&self) -> u64 {
+        self.natural_finish_count.load(Ordering::Acquire)
+    }
+
+    /// Номер команды воспроизведения, актуальный в момент фиксации окончания.
+    pub fn natural_finish_seq(&self) -> u64 {
+        self.natural_finish_seq.load(Ordering::Acquire)
+    }
+
+    /// Текущий номер обработанной команды воспроизведения.
+    pub fn playback_seq(&self) -> u64 {
+        self.playback_seq.load(Ordering::Acquire)
+    }
+}
 
 /// Команды, которые UI отправляет в поток аудио.
 pub enum AudioCommand {
@@ -29,6 +56,7 @@ pub enum AudioEvent {
 pub struct AudioEngine {
     commands: Sender<AudioCommand>,
     events: Receiver<AudioEvent>,
+    status: Arc<AudioStatus>,
 }
 
 impl AudioEngine {
@@ -41,21 +69,34 @@ impl AudioEngine {
     pub fn poll_event(&self) -> Option<AudioEvent> {
         self.events.try_recv().ok()
     }
+
+    /// Возвращает разделяемый статус для фонового вотчера окончания трека.
+    pub fn status(&self) -> Arc<AudioStatus> {
+        Arc::clone(&self.status)
+    }
+
+    /// Клон канала команд (для фонового автоперехода).
+    pub fn command_sender(&self) -> Sender<AudioCommand> {
+        self.commands.clone()
+    }
 }
 
 /// Запускает аудио-движок в отдельном потоке.
 pub fn spawn_audio_engine() -> AudioEngine {
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
+    let status = Arc::new(AudioStatus::default());
+    let thread_status = Arc::clone(&status);
 
     thread::Builder::new()
         .name("nmb-audio".to_owned())
-        .spawn(move || run_engine(command_rx, event_tx))
+        .spawn(move || run_engine(command_rx, event_tx, thread_status))
         .expect("не удалось запустить аудио-поток");
 
     AudioEngine {
         commands: command_tx,
         events: event_rx,
+        status,
     }
 }
 
@@ -337,7 +378,7 @@ impl AudioState {
     }
 
     /// Периодически отправляет позицию в UI и ловит окончание трека.
-    fn tick(&mut self, events: &Sender<AudioEvent>) {
+    fn tick(&mut self, events: &Sender<AudioEvent>, status: &AudioStatus, playback_seq: u64) {
         if self.sink.is_none() || self.is_paused {
             return;
         }
@@ -352,6 +393,15 @@ impl AudioState {
             .unwrap_or(false);
 
         if finished {
+            // Фиксируем естественное окончание для фонового вотчера:
+            // seq позволяет отбросить устаревшее окончание, если пользователь
+            // уже успел нажать Prev/Next/Stop/Pause.
+            status
+                .natural_finish_seq
+                .store(playback_seq, Ordering::Release);
+            status
+                .natural_finish_count
+                .fetch_add(1, Ordering::AcqRel);
             let _ = events.send(AudioEvent::Finished);
             self.stop_sink();
             self.is_paused = true;
@@ -360,24 +410,49 @@ impl AudioState {
     }
 }
 
-fn run_engine(commands: Receiver<AudioCommand>, events: Sender<AudioEvent>) {
+fn run_engine(
+    commands: Receiver<AudioCommand>,
+    events: Sender<AudioEvent>,
+    status: Arc<AudioStatus>,
+) {
     let mut state = AudioState::new();
+    let mut playback_seq = 0_u64;
 
     loop {
         // 1. Обрабатываем все накопившиеся команды.
         while let Ok(command) = commands.try_recv() {
             match command {
-                AudioCommand::Play(path) => state.play(path, &events),
-                AudioCommand::Pause => state.pause(&events),
-                AudioCommand::Resume => state.resume(&events),
-                AudioCommand::Stop => state.stop(),
+                AudioCommand::Play(path) => {
+                    playback_seq = playback_seq.wrapping_add(1);
+                    status.playback_seq.store(playback_seq, Ordering::Release);
+                    state.play(path, &events);
+                }
+                AudioCommand::Pause => {
+                    playback_seq = playback_seq.wrapping_add(1);
+                    status.playback_seq.store(playback_seq, Ordering::Release);
+                    state.pause(&events);
+                }
+                AudioCommand::Resume => {
+                    playback_seq = playback_seq.wrapping_add(1);
+                    status.playback_seq.store(playback_seq, Ordering::Release);
+                    state.resume(&events);
+                }
+                AudioCommand::Stop => {
+                    playback_seq = playback_seq.wrapping_add(1);
+                    status.playback_seq.store(playback_seq, Ordering::Release);
+                    state.stop();
+                }
                 AudioCommand::SetVolume(volume) => state.set_volume(volume),
-                AudioCommand::Seek(position_secs) => state.seek(position_secs, &events),
+                AudioCommand::Seek(position_secs) => {
+                    playback_seq = playback_seq.wrapping_add(1);
+                    status.playback_seq.store(playback_seq, Ordering::Release);
+                    state.seek(position_secs, &events);
+                }
             }
         }
 
         // 2. Периодически сообщаем позицию и ловим окончание трека.
-        state.tick(&events);
+        state.tick(&events, &status, playback_seq);
 
         thread::sleep(Duration::from_millis(100));
     }

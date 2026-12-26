@@ -1,6 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
@@ -10,7 +12,7 @@ use eframe::egui::{
 use lofty::prelude::*;
 use walkdir::WalkDir;
 
-use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent};
+use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent, AudioStatus};
 use crate::cache;
 use crate::config::AppConfig;
 use crate::covers;
@@ -78,6 +80,64 @@ pub struct ArtistOnlineTrack {
 pub struct ArtistOnlineData {
     pub soundcloud: Vec<ArtistOnlineTrack>,
     pub youtube: Vec<ArtistOnlineTrack>,
+}
+
+/// Разделяемое с фоновым вотчером состояние для автоперехода треков.
+struct PlaybackShared {
+    signature: u64,
+    /// Счётчик явных действий пользователя (play/stop/skip/pause/resume).
+    /// Позволяет вотчеру не выполнять двойное переключение.
+    user_seq: u64,
+    /// Вотчер уже переключил трек, но UI ещё не применил событие.
+    awaiting_app_apply: bool,
+    repeat_one: bool,
+    shuffle: bool,
+    queue: Vec<Track>,
+    fallback_tracks: Vec<Track>,
+    playlist: Vec<Track>,
+    current_index: Option<usize>,
+    cookies_browser: Option<String>,
+    cookies_file: Option<PathBuf>,
+    player_client_fallback: bool,
+    youtube_cache_dir: PathBuf,
+    soundcloud_cache_root: PathBuf,
+    max_cache_bytes: u64,
+}
+
+impl Default for PlaybackShared {
+    fn default() -> Self {
+        Self {
+            signature: 0,
+            user_seq: 0,
+            awaiting_app_apply: false,
+            repeat_one: false,
+            shuffle: false,
+            queue: Vec::new(),
+            fallback_tracks: Vec::new(),
+            playlist: Vec::new(),
+            current_index: None,
+            cookies_browser: None,
+            cookies_file: None,
+            player_client_fallback: false,
+            youtube_cache_dir: PathBuf::new(),
+            soundcloud_cache_root: PathBuf::new(),
+            max_cache_bytes: 0,
+        }
+    }
+}
+
+/// События фонового автоперехода, которые надо отразить в состоянии UI.
+enum AutoAdvanceEvent {
+    Started {
+        generation: u64,
+        playlist: Vec<Track>,
+        index: usize,
+        audio_path: PathBuf,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
 }
 
 /// Приложение плеера: хранит тему, состояние плеера и строку поиска.
@@ -253,16 +313,33 @@ pub struct MusicApp {
     cookies_file: Option<PathBuf>,
     /// Fallback-клиент для yt-dlp
     player_client_fallback: bool,
+
+    // --- Фоновый автопереход и пробуждение UI ---
+    /// Сохранённый контекст egui, чтобы фоновые потоки будили UI.
+    egui_ctx: egui::Context,
+    /// Общее состояние с фоновым вотчером окончания трека.
+    playback_shared: Arc<Mutex<PlaybackShared>>,
+    /// События фонового автоперехода для UI.
+    auto_advance_rx: Receiver<AutoAdvanceEvent>,
 }
 
 impl MusicApp {
-    pub fn new(theme: Theme) -> Self {
+    pub fn new(theme: Theme, ctx: egui::Context) -> Self {
         let config = storage::load_config();
         let playlists = storage::load_playlists();
         let history = storage::load_history();
 
         let audio = spawn_audio_engine();
         let _ = audio.send(AudioCommand::SetVolume(config.volume));
+        let playback_shared = Arc::new(Mutex::new(PlaybackShared::default()));
+        let (auto_advance_tx, auto_advance_rx) = mpsc::channel();
+        spawn_playback_watcher(
+            Arc::clone(&playback_shared),
+            audio.status(),
+            audio.command_sender(),
+            auto_advance_tx,
+            ctx.clone(),
+        );
 
         let mut player = PlayerState::default();
         player.volume = config.volume;
@@ -417,6 +494,9 @@ impl MusicApp {
             cookies_browser,
             cookies_file,
             player_client_fallback: false,
+            egui_ctx: ctx,
+            playback_shared,
+            auto_advance_rx,
         }
     }
 
@@ -729,6 +809,7 @@ impl MusicApp {
     }
 
     fn play_local_file(&mut self, path: PathBuf) {
+        self.bump_playback_action();
         self.error = None;
         self.player.position_secs = 0.0;
         self.had_audio_error = false;
@@ -1085,6 +1166,7 @@ impl MusicApp {
             return;
         };
 
+        self.bump_playback_action();
         self.cache_request_id = self.cache_request_id.wrapping_add(1);
         self.sc_cache_request_id = self.sc_cache_request_id.wrapping_add(1);
         let request_id = self.cache_request_id;
@@ -1110,12 +1192,14 @@ impl MusicApp {
                 let cache_dir = self.config.youtube_cache_dir();
                 let max_bytes = self.config.max_cache_mb.saturating_mul(1024 * 1024);
                 let tx = self.yt_cache_tx.clone();
+                let repaint = self.egui_ctx.clone();
                 std::thread::spawn(move || {
                     let result = youtube::download_to_cache(&video_id, &cache_dir, &cookies);
                     if result.is_ok() {
                         let _ = youtube::enforce_cache_limit(&cache_dir, max_bytes);
                     }
                     let _ = tx.send((request_id, index, result));
+                    repaint.request_repaint();
                 });
             }
             TrackSource::SoundCloud { id, url } => {
@@ -1128,15 +1212,18 @@ impl MusicApp {
 
                 let cache_root = self.config.soundcloud_cache_root();
                 let tx = self.sc_cache_tx.clone();
+                let repaint = self.egui_ctx.clone();
                 std::thread::spawn(move || {
                     let result = soundcloud::download_to_cache(&id, &url, &cache_root);
                     let _ = tx.send((sc_request_id, index, result));
+                    repaint.request_repaint();
                 });
             }
         }
     }
 
     fn stop_audio(&mut self) {
+        self.bump_playback_action();
         let _ = self.audio.send(AudioCommand::Stop);
         self.started = false;
         self.current_audio_path = None;
@@ -1149,12 +1236,231 @@ impl MusicApp {
         self.sc_cache_status = None;
     }
 
+    /// Отмечает явное действие пользователя, чтобы фоновый вотчер не сделал
+    /// лишнее автопереключение и не перезаписал состояние UI.
+    fn bump_playback_action(&mut self) {
+        if let Ok(mut shared) = self.playback_shared.lock() {
+            shared.user_seq = shared.user_seq.wrapping_add(1);
+            shared.awaiting_app_apply = false;
+        }
+    }
+
+    /// Список запасного источника для автоперехода по активной вкладке.
+    fn fallback_tracks_for_advance(&self) -> Vec<Track> {
+        match self.player.active_tab {
+            Tab::Library => self.local_tracks.clone(),
+            Tab::YouTube => self.yt_results.clone(),
+            Tab::SoundCloud => self.sc_results.clone(),
+            Tab::Queue => Vec::new(),
+            Tab::Playlists => self.playlist_playback_tracks(),
+            Tab::History => self.history.clone(),
+            Tab::Settings => Vec::new(),
+        }
+    }
+
+    /// Дешёвая подпись состояния, влияющего на автопереход.
+    fn playback_snapshot_signature(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.player.repeat_one.hash(&mut hasher);
+        self.player.shuffle.hash(&mut hasher);
+        let tab_tag = match self.player.active_tab {
+            Tab::Library => 0_u8,
+            Tab::YouTube => 1,
+            Tab::SoundCloud => 2,
+            Tab::Queue => 3,
+            Tab::Playlists => 4,
+            Tab::History => 5,
+            Tab::Settings => 6,
+        };
+        tab_tag.hash(&mut hasher);
+        self.queue.len().hash(&mut hasher);
+        if let Some(first) = self.queue.first() {
+            track_cover_key(first).hash(&mut hasher);
+        }
+        if let Some(last) = self.queue.last() {
+            track_cover_key(last).hash(&mut hasher);
+        }
+        self.local_tracks.len().hash(&mut hasher);
+        self.yt_results.len().hash(&mut hasher);
+        if let Some(first) = self.yt_results.first() {
+            track_cover_key(first).hash(&mut hasher);
+        }
+        if let Some(last) = self.yt_results.last() {
+            track_cover_key(last).hash(&mut hasher);
+        }
+        self.sc_results.len().hash(&mut hasher);
+        if let Some(first) = self.sc_results.first() {
+            track_cover_key(first).hash(&mut hasher);
+        }
+        if let Some(last) = self.sc_results.last() {
+            track_cover_key(last).hash(&mut hasher);
+        }
+        self.history.len().hash(&mut hasher);
+        if let Some(last) = self.history.last() {
+            track_cover_key(last).hash(&mut hasher);
+        }
+        self.playlist_playback_id.hash(&mut hasher);
+        self.playlists.len().hash(&mut hasher);
+        for playlist in &self.playlists {
+            playlist.id.hash(&mut hasher);
+            playlist.tracks.len().hash(&mut hasher);
+        }
+        if let Some(id) = self.playlist_playback_id.as_deref() {
+            if let Some(playlist) = self.playlists.iter().find(|p| p.id == id) {
+                for track in &playlist.tracks {
+                    track_cover_key(track).hash(&mut hasher);
+                }
+            }
+        }
+        self.player.playlist.len().hash(&mut hasher);
+        self.player.current_track.hash(&mut hasher);
+        if let Some(track) = self.current_track() {
+            track_cover_key(track).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Публикует актуальный снимок состояния для фонового вотчера.
+    fn sync_shared_playback(&mut self) {
+        let signature = self.playback_snapshot_signature();
+        {
+            let Ok(shared) = self.playback_shared.lock() else {
+                return;
+            };
+            if shared.awaiting_app_apply || shared.signature == signature {
+                return;
+            }
+        }
+        let snapshot = PlaybackShared {
+            signature,
+            user_seq: 0,
+            awaiting_app_apply: false,
+            repeat_one: self.player.repeat_one,
+            shuffle: self.player.shuffle,
+            queue: self.queue.clone(),
+            fallback_tracks: self.fallback_tracks_for_advance(),
+            playlist: self.player.playlist.clone(),
+            current_index: self.player.current_track,
+            cookies_browser: self.cookies_browser.clone(),
+            cookies_file: self.cookies_file.clone(),
+            player_client_fallback: self.player_client_fallback,
+            youtube_cache_dir: self.config.youtube_cache_dir(),
+            soundcloud_cache_root: self.config.soundcloud_cache_root(),
+            max_cache_bytes: self.config.max_cache_mb.saturating_mul(1024 * 1024),
+        };
+        if let Ok(mut shared) = self.playback_shared.lock() {
+            if shared.awaiting_app_apply {
+                return;
+            }
+            let user_seq = shared.user_seq;
+            *shared = snapshot;
+            shared.user_seq = user_seq;
+        }
+    }
+
+    /// Применяет события фонового автоперехода, накопившиеся, пока UI был скрыт.
+    fn drain_auto_advance_events(&mut self, ctx: &egui::Context) {
+        let mut applied = false;
+        loop {
+            let event = match self.auto_advance_rx.try_recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            };
+            match event {
+                AutoAdvanceEvent::Started {
+                    generation,
+                    playlist,
+                    index,
+                    audio_path,
+                } => {
+                    let valid = self
+                        .playback_shared
+                        .lock()
+                        .map(|mut shared| {
+                            if shared.user_seq != generation {
+                                return false;
+                            }
+                            shared.awaiting_app_apply = false;
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !valid {
+                        continue;
+                    }
+                    let Some(track) = playlist.get(index).cloned() else {
+                        continue;
+                    };
+                    applied = true;
+                    self.cache_request_id = self.cache_request_id.wrapping_add(1);
+                    self.sc_cache_request_id = self.sc_cache_request_id.wrapping_add(1);
+                    self.is_caching = false;
+                    self.cache_status = None;
+                    self.is_sc_caching = false;
+                    self.sc_cache_status = None;
+                    self.player.playlist = playlist;
+                    self.player.current_track = Some(index);
+                    self.player.is_playing = true;
+                    self.player.position_secs = 0.0;
+                    self.started = true;
+                    self.current_audio_path = Some(audio_path);
+                    self.had_audio_error = false;
+                    self.error = None;
+                    self.seeking = false;
+                    let language = self.config.language;
+                    let t = i18n::tr(language);
+                    match &track.source {
+                        TrackSource::YouTube(_) => {
+                            self.yt_status = Some(t.status_done.to_owned());
+                        }
+                        TrackSource::SoundCloud { .. } => {
+                            self.sc_status = Some(t.status_done.to_owned());
+                        }
+                        TrackSource::Local(_) => {}
+                    }
+                    self.record_history(track);
+                    self.media_metadata_dirty = true;
+                    self.media_keys.request_position_refresh();
+                }
+                AutoAdvanceEvent::Error {
+                    generation,
+                    message,
+                } => {
+                    let valid = self
+                        .playback_shared
+                        .lock()
+                        .map(|mut shared| {
+                            if shared.user_seq != generation {
+                                return false;
+                            }
+                            shared.awaiting_app_apply = false;
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !valid {
+                        continue;
+                    }
+                    applied = true;
+                    self.player.is_playing = false;
+                    self.started = false;
+                    self.current_audio_path = None;
+                    self.error = Some(message.clone());
+                    self.yt_status = Some(message.clone());
+                    self.sc_status = Some(message);
+                }
+            }
+        }
+        if applied {
+            ctx.request_repaint();
+        }
+    }
+
     /// Запуск/возобновление воспроизведения (кнопка Play и MPRIS Play).
     fn play_playback(&mut self) {
         if self.player.playlist.is_empty() || self.player.is_playing {
             return;
         }
         if self.started {
+            self.bump_playback_action();
             let _ = self.audio.send(AudioCommand::Resume);
             self.player.is_playing = true;
             self.error = None;
@@ -1168,6 +1474,7 @@ impl MusicApp {
         if !self.player.is_playing {
             return;
         }
+        self.bump_playback_action();
         let _ = self.audio.send(AudioCommand::Pause);
         self.player.is_playing = false;
         self.error = None;
@@ -1390,7 +1697,9 @@ impl MusicApp {
         }
     }
 
-    /// Автопереход после естественного завершения трека.
+    /// Автопереход после естественного завершения трека (справочная логика;
+    /// фактически его выполняет фоновый вотчер, чтобы работать при скрытом окне).
+    #[allow(dead_code)]
     fn advance_after_finish(&mut self) {
         if self.player.repeat_one && self.player.current_track.is_some() {
             self.player.position_secs = 0.0;
@@ -1540,13 +1849,13 @@ impl MusicApp {
                     self.player.position_secs = position;
                 }
                 AudioEvent::Finished => {
+                    // Автопереход выполняет фоновый вотчер (см. spawn_playback_watcher),
+                    // поэтому UI здесь только фиксирует остановку текущего трека.
                     self.player.is_playing = false;
                     self.started = false;
                     self.current_audio_path = None;
                     if self.had_audio_error {
                         self.had_audio_error = false;
-                    } else {
-                        self.advance_after_finish();
                     }
                 }
                 AudioEvent::Error(message) => {
@@ -5756,6 +6065,255 @@ fn pick_next_index(
     }
 }
 
+/// Состояние решения вотчера об автопереходе.
+struct WatchDecision {
+    generation: u64,
+    finished_seq: u64,
+    playlist: Vec<Track>,
+    index: usize,
+    track: Track,
+    cookies_browser: Option<String>,
+    cookies_file: Option<PathBuf>,
+    player_client_fallback: bool,
+    youtube_cache_dir: PathBuf,
+    soundcloud_cache_root: PathBuf,
+    max_cache_bytes: u64,
+}
+
+/// Запускает фоновый вотчер окончания трека. Он опрашивает `AudioStatus`
+/// каждые 100 мс и сам запускает следующий трек через аудио-движок, поэтому
+/// автопереход работает даже при скрытом окне, когда `update()` не вызывается.
+fn spawn_playback_watcher(
+    shared: Arc<Mutex<PlaybackShared>>,
+    status: Arc<AudioStatus>,
+    commands: Sender<AudioCommand>,
+    bg_tx: Sender<AutoAdvanceEvent>,
+    ctx: egui::Context,
+) {
+    let _ = std::thread::Builder::new()
+        .name("nmb-watcher".to_owned())
+        .spawn(move || {
+            let mut last_finished = status.natural_finish_count();
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let count = status.natural_finish_count();
+                if count == last_finished {
+                    continue;
+                }
+                last_finished = count;
+                let finished_seq = status.natural_finish_seq();
+                // Если после окончания трека уже обработана команда
+                // пользователя (Prev/Next/Stop/Pause) — не переключаем.
+                if status.playback_seq() != finished_seq {
+                    continue;
+                }
+                ctx.request_repaint();
+                handle_natural_finish(
+                    &shared,
+                    &status,
+                    &commands,
+                    &bg_tx,
+                    &ctx,
+                    finished_seq,
+                );
+            }
+        });
+}
+
+/// Вычисляет и запускает следующий трек после естественного окончания.
+fn handle_natural_finish(
+    shared: &Arc<Mutex<PlaybackShared>>,
+    status: &Arc<AudioStatus>,
+    commands: &Sender<AudioCommand>,
+    bg_tx: &Sender<AutoAdvanceEvent>,
+    ctx: &egui::Context,
+    finished_seq: u64,
+) {
+    let decision = {
+        let Ok(guard) = shared.lock() else {
+            return;
+        };
+        let current_source = guard
+            .current_index
+            .and_then(|index| guard.playlist.get(index))
+            .map(|track| track.source.clone());
+        let mut next: Option<(Vec<Track>, usize)> = None;
+        if guard.repeat_one {
+            if let Some(index) = guard.current_index {
+                if index < guard.playlist.len() {
+                    next = Some((guard.playlist.clone(), index));
+                }
+            }
+        }
+        if next.is_none() {
+            if let Some(index) =
+                pick_next_index(&guard.queue, current_source.as_ref(), guard.shuffle)
+            {
+                next = Some((guard.queue.clone(), index));
+            } else if let Some(index) =
+                pick_next_index(&guard.fallback_tracks, current_source.as_ref(), guard.shuffle)
+            {
+                next = Some((guard.fallback_tracks.clone(), index));
+            }
+        }
+        let Some((playlist, index)) = next else {
+            return;
+        };
+        let Some(track) = playlist.get(index).cloned() else {
+            return;
+        };
+        WatchDecision {
+            generation: guard.user_seq,
+            finished_seq,
+            playlist,
+            index,
+            track,
+            cookies_browser: guard.cookies_browser.clone(),
+            cookies_file: guard.cookies_file.clone(),
+            player_client_fallback: guard.player_client_fallback,
+            youtube_cache_dir: guard.youtube_cache_dir.clone(),
+            soundcloud_cache_root: guard.soundcloud_cache_root.clone(),
+            max_cache_bytes: guard.max_cache_bytes,
+        }
+    };
+    let generation = decision.generation;
+    let finished_seq = decision.finished_seq;
+    match decision.track.source.clone() {
+        TrackSource::Local(path) => {
+            let Ok(mut guard) = shared.lock() else {
+                return;
+            };
+            if guard.user_seq != generation || status.playback_seq() != finished_seq {
+                return;
+            }
+            guard.playlist = decision.playlist.clone();
+            guard.current_index = Some(decision.index);
+            guard.awaiting_app_apply = true;
+            if commands.send(AudioCommand::Play(path.clone())).is_err() {
+                guard.awaiting_app_apply = false;
+                return;
+            }
+            let _ = bg_tx.send(AutoAdvanceEvent::Started {
+                generation,
+                playlist: decision.playlist,
+                index: decision.index,
+                audio_path: path,
+            });
+            drop(guard);
+            ctx.request_repaint();
+        }
+        TrackSource::YouTube(video_id) => {
+            let cookies = youtube::YtDlpCookies {
+                cookies_browser: decision.cookies_browser,
+                cookies_file: decision.cookies_file,
+                player_client_fallback: decision.player_client_fallback,
+            };
+            let cache_dir = decision.youtube_cache_dir;
+            let max_bytes = decision.max_cache_bytes;
+            let shared = Arc::clone(shared);
+            let status = Arc::clone(status);
+            let commands = commands.clone();
+            let bg_tx = bg_tx.clone();
+            let ctx = ctx.clone();
+            let playlist = decision.playlist;
+            let index = decision.index;
+            std::thread::spawn(move || {
+                let result = youtube::download_to_cache(&video_id, &cache_dir, &cookies);
+                if result.is_ok() {
+                    let _ = youtube::enforce_cache_limit(&cache_dir, max_bytes);
+                }
+                match result {
+                    Ok(path) => {
+                        let Ok(mut guard) = shared.lock() else {
+                            return;
+                        };
+                        if guard.user_seq != generation || status.playback_seq() != finished_seq
+                        {
+                            return;
+                        }
+                        guard.playlist = playlist.clone();
+                        guard.current_index = Some(index);
+                        guard.awaiting_app_apply = true;
+                        if commands.send(AudioCommand::Play(path.clone())).is_err() {
+                            guard.awaiting_app_apply = false;
+                            return;
+                        }
+                        let _ = bg_tx.send(AutoAdvanceEvent::Started {
+                            generation,
+                            playlist,
+                            index,
+                            audio_path: path,
+                        });
+                        drop(guard);
+                        ctx.request_repaint();
+                    }
+                    Err(message) => {
+                        let valid = shared
+                            .lock()
+                            .map(|guard| guard.user_seq == generation)
+                            .unwrap_or(false);
+                        if valid {
+                            let _ =
+                                bg_tx.send(AutoAdvanceEvent::Error { generation, message });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+        TrackSource::SoundCloud { id, url } => {
+            let cache_root = decision.soundcloud_cache_root;
+            let shared = Arc::clone(shared);
+            let status = Arc::clone(status);
+            let commands = commands.clone();
+            let bg_tx = bg_tx.clone();
+            let ctx = ctx.clone();
+            let playlist = decision.playlist;
+            let index = decision.index;
+            std::thread::spawn(move || {
+                let result = soundcloud::download_to_cache(&id, &url, &cache_root);
+                match result {
+                    Ok(path) => {
+                        let Ok(mut guard) = shared.lock() else {
+                            return;
+                        };
+                        if guard.user_seq != generation || status.playback_seq() != finished_seq
+                        {
+                            return;
+                        }
+                        guard.playlist = playlist.clone();
+                        guard.current_index = Some(index);
+                        guard.awaiting_app_apply = true;
+                        if commands.send(AudioCommand::Play(path.clone())).is_err() {
+                            guard.awaiting_app_apply = false;
+                            return;
+                        }
+                        let _ = bg_tx.send(AutoAdvanceEvent::Started {
+                            generation,
+                            playlist,
+                            index,
+                            audio_path: path,
+                        });
+                        drop(guard);
+                        ctx.request_repaint();
+                    }
+                    Err(message) => {
+                        let valid = shared
+                            .lock()
+                            .map(|guard| guard.user_seq == generation)
+                            .unwrap_or(false);
+                        if valid {
+                            let _ =
+                                bg_tx.send(AutoAdvanceEvent::Error { generation, message });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 impl eframe::App for MusicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let media_keys_were_enabled = self.media_keys.is_enabled();
@@ -5766,6 +6324,7 @@ impl eframe::App for MusicApp {
         }
         self.drain_media_commands();
         self.drain_audio_events();
+        self.drain_auto_advance_events(ctx);
         self.drain_local_scan();
         self.drain_yt_events();
         self.drain_yt_cache();
@@ -5790,10 +6349,11 @@ impl eframe::App for MusicApp {
             self.playlist_add_dialog(ctx);
         }
         self.sync_media_state();
+        // Публикуем снимок для фонового вотчера (после применения событий UI).
+        self.sync_shared_playback();
 
-        // Пока трек играет или идёт сетевой запрос — обновляем UI каждые 100 мс.
-        if self.player.is_playing
-            || self.is_scanning_local
+        // Пока идёт фоновая работа — обновляем UI чаще.
+        if self.is_scanning_local
             || self.is_searching
             || self.is_loading_related
             || self.is_caching
@@ -5805,6 +6365,10 @@ impl eframe::App for MusicApp {
             || !self.artist_online_pending.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        // Пока трек играет (не на паузе) — обновляем прогресс/время/обложку.
+        if self.player.is_playing {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 }

@@ -29,7 +29,8 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             let theme = storage::load_config().theme;
             theme.apply(&cc.egui_ctx);
-            Ok(Box::new(MusicApp::new(theme)))
+            let ctx = cc.egui_ctx.clone();
+            Ok(Box::new(MusicApp::new(theme, ctx)))
         }),
     )
 }
