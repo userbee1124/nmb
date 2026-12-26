@@ -760,3 +760,24 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--cookies-from-browser"));
     }
 }
+
+/// Для списков берём компактное превью YouTube `mqdefault.jpg` (320x180)
+/// вместо оригинала; для крупной обложки сохраняем исходный URL.
+pub fn cover_url_for_size(url: &str, full: bool) -> String {
+    let url = url.trim();
+    if url.is_empty() || full {
+        return url.to_owned();
+    }
+    let (base, _) = url.split_once('?').unwrap_or((url, ""));
+    let lower = base.to_ascii_lowercase();
+    if !(lower.contains("ytimg.com") || lower.contains("youtube.com")) {
+        return url.to_owned();
+    }
+    if !(lower.contains("/vi/") || lower.contains("/vi_webp/") || lower.contains("/an_/")) {
+        return url.to_owned();
+    }
+    let Some(slash) = base.rfind('/') else {
+        return url.to_owned();
+    };
+    format!("{}mqdefault.jpg", &base[..slash + 1])
+}

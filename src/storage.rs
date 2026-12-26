@@ -10,11 +10,17 @@ use crate::models::Track;
 pub const MAX_HISTORY: usize = 50;
 
 /// Пользовательский плейлист.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: String,
     pub name: String,
     pub tracks: Vec<Track>,
+    /// Необязательное описание (для совместимости со старыми JSON).
+    #[serde(default)]
+    pub description: String,
+    /// Необязательный путь/URL обложки плейлиста (для совместимости со старыми JSON).
+    #[serde(default)]
+    pub cover_path: Option<String>,
 }
 
 /// Каталог конфигурации/данных приложения: `~/.config/nmb` или аналог.
@@ -256,11 +262,15 @@ mod tests {
                 ),
                 sample_track(TrackSource::YouTube("dQw4w9WgXcQ".to_owned()), "YT"),
             ],
+            description: "Late night mix".to_owned(),
+            cover_path: Some("/covers/mix.png".to_owned()),
         }];
         save_playlists_to(&dir, &playlists).unwrap();
         let loaded = load_playlists_from(&dir);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Mix");
+        assert_eq!(loaded[0].description, "Late night mix");
+        assert_eq!(loaded[0].cover_path.as_deref(), Some("/covers/mix.png"));
         assert_eq!(loaded[0].tracks.len(), 3);
         assert_eq!(loaded[0].tracks[0].source, playlists[0].tracks[0].source);
         assert_eq!(loaded[0].tracks[1].source, playlists[0].tracks[1].source);
@@ -274,6 +284,16 @@ mod tests {
         std::fs::write(playlists_path_in(&dir), b"not json").unwrap();
         assert!(load_playlists_from(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_playlist_json_defaults_description_and_cover_path() {
+        let legacy = r#"[{"id":"pl-old","name":"Old","tracks":[]}]"#;
+        let loaded: Vec<Playlist> = serde_json::from_str(legacy).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "pl-old");
+        assert!(loaded[0].description.is_empty());
+        assert!(loaded[0].cover_path.is_none());
     }
 
     #[test]

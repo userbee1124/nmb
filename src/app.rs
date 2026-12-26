@@ -15,6 +15,7 @@ use crate::cache;
 use crate::config::AppConfig;
 use crate::covers;
 use crate::i18n::{self, Language};
+use crate::lyrics;
 use crate::media_keys::{self, MediaCommand, MediaControlsManager, PlaybackState};
 use crate::models::{format_time, PlayerState, Tab, Track, TrackSource};
 use crate::soundcloud;
@@ -29,9 +30,30 @@ enum TrackList {
     Youtube,
     YoutubeRelated,
     SoundCloud,
+    Artist,
     Queue,
     Playlist,
     History,
+}
+
+/// Категория поиска в библиотеке.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SearchCategory {
+    #[default]
+    All,
+    Tracks,
+    Artists,
+    Playlists,
+}
+
+/// Фильтр источника онлайн-треков на странице артиста.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ArtistSourceFilter {
+    #[default]
+    All,
+    Library,
+    SoundCloud,
+    YouTube,
 }
 
 /// Действия, выбранные пользователем в строке трека.
@@ -41,6 +63,21 @@ struct RowActions {
     queue: Option<usize>,
     add_to_playlist: Option<usize>,
     remove_from_cache: Option<usize>,
+    artist: Option<String>,
+}
+
+/// Данные онлайн-треков артиста из SoundCloud и YouTube.
+#[derive(Clone)]
+pub struct ArtistOnlineTrack {
+    pub track: Track,
+    pub plays: Option<u64>,
+}
+
+/// Сводные данные онлайн-треков артиста с двух источников.
+#[derive(Clone)]
+pub struct ArtistOnlineData {
+    pub soundcloud: Vec<ArtistOnlineTrack>,
+    pub youtube: Vec<ArtistOnlineTrack>,
 }
 
 /// Приложение плеера: хранит тему, состояние плеера и строку поиска.
@@ -48,8 +85,12 @@ struct RowActions {
 pub struct MusicApp {
     theme: Theme,
     player: PlayerState,
+    /// Запомненная громкость для переключения Mute.
+    muted_volume: f32,
     /// Поисковый запрос вкладки «Библиотека».
     search_query: String,
+    /// Категория поиска в библиотеке (All/Tracks/Artists/Playlists).
+    search_category: SearchCategory,
     /// Поисковый запрос вкладки «Очередь».
     queue_query: String,
     /// Статус операций с очередью (например, удаление трека из кэша).
@@ -76,6 +117,14 @@ pub struct MusicApp {
     is_loading_cover: bool,
     cover_tx: Sender<(u64, Option<ColorImage>)>,
     cover_rx: Receiver<(u64, Option<ColorImage>)>,
+    /// Кэш текстур обложек для списков/артиста: ключ (трек + размер) -> текстура.
+    art_cache: HashMap<String, Option<TextureHandle>>,
+    /// Ключи обложек, уже поставленных в очередь фоновой загрузки.
+    art_pending: HashSet<String>,
+    /// Очередь запросов одного фонового потока загрузки обложек.
+    art_req_tx: Sender<(String, PathBuf, Track, u32)>,
+    /// Результаты фоновой загрузки обложек: ключ -> изображение.
+    art_res_rx: Receiver<(String, Option<ColorImage>)>,
     /// Пользователь в данный момент перетаскивает ползунок прогресса.
     seeking: bool,
     /// Предыдущий запуск завершился ошибкой — не автопереключаем трек.
@@ -115,6 +164,24 @@ pub struct MusicApp {
     playlist_name_input: String,
     playlist_add_track: Option<Track>,
     playlist_status: Option<String>,
+    /// Открыта ли страница артиста.
+    active_artist: Option<String>,
+    /// Открыт ли режим Now Playing.
+    now_playing_open: bool,
+    /// Статус операции с артистом онлайн.
+    artist_status: Option<String>,
+    /// Выбранный фильтр источника на странице артиста.
+    artist_source_filter: ArtistSourceFilter,
+    /// Индикация о копировании слов песни.
+    lyrics_copy_notice: Option<String>,
+    /// Показывать ли колонку текста в Now Playing.
+    lyrics_visible: bool,
+    /// Кэш текстов песен: ключ трека -> текст (None — не найден).
+    lyrics_cache: HashMap<String, Option<String>>,
+    /// Ключ трека, для которого текст сейчас загружается в фоне.
+    lyrics_loading_key: Option<String>,
+    lyrics_tx: Sender<(String, Option<String>)>,
+    lyrics_rx: Receiver<(String, Option<String>)>,
     history: Vec<Track>,
 
     // --- Единый кэш: закэшированные размеры и статус операций ---
@@ -135,13 +202,22 @@ pub struct MusicApp {
     sc_results: Vec<Track>,
     sc_searching: bool,
     sc_status: Option<String>,
-    sc_search_tx: Sender<Result<Vec<Track>, String>>,
-    sc_search_rx: Receiver<Result<Vec<Track>, String>>,
+    sc_search_request_id: u64,
+    sc_search_deadline: Option<Instant>,
+    sc_search_tx: Sender<(u64, Result<Vec<Track>, String>)>,
+    sc_search_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
     sc_cache_tx: Sender<(u64, usize, Result<PathBuf, String>)>,
     sc_cache_rx: Receiver<(u64, usize, Result<PathBuf, String>)>,
     is_sc_caching: bool,
     sc_cache_status: Option<String>,
     sc_cache_request_id: u64,
+
+    // --- Онлайн-данные артиста ---
+    artist_online_cache: HashMap<String, ArtistOnlineData>,
+    artist_online_pending: HashSet<String>,
+    artist_online_error: Option<String>,
+    artist_online_tx: Sender<(String, Result<ArtistOnlineData, String>)>,
+    artist_online_rx: Receiver<(String, Result<ArtistOnlineData, String>)>,
 
     // --- Вкладка YouTube ---
     /// Поисковый запрос или ссылка/ID, введённые пользователем.
@@ -157,8 +233,10 @@ pub struct MusicApp {
     yt_selected: Option<String>,
     /// Есть ли `yt-dlp` в PATH (проверяется при старте и на вкладке YouTube).
     yt_dlp_available: bool,
-    yt_search_tx: Sender<Result<Vec<Track>, String>>,
-    yt_search_rx: Receiver<Result<Vec<Track>, String>>,
+    yt_search_request_id: u64,
+    yt_search_deadline: Option<Instant>,
+    yt_search_tx: Sender<(u64, Result<Vec<Track>, String>)>,
+    yt_search_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
     /// Канал похожих треков: (номер запроса, результат).
     yt_related_tx: Sender<(u64, Result<Vec<Track>, String>)>,
     yt_related_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
@@ -199,7 +277,23 @@ impl MusicApp {
         let (sc_cache_tx, sc_cache_rx) = mpsc::channel();
         let (local_scan_tx, local_scan_rx) = mpsc::channel();
         let (cover_tx, cover_rx) = mpsc::channel();
+        let (lyrics_tx, lyrics_rx) = mpsc::channel();
+        let (artist_online_tx, artist_online_rx) = mpsc::channel();
+        let (art_req_tx, art_req_rx) =
+            mpsc::channel::<(String, PathBuf, Track, u32)>();
+        let (art_res_tx, art_res_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
+        std::thread::spawn(move || {
+            while let Ok((key, cache_dir, track, size)) = art_req_rx.recv() {
+                let image = covers::load_cover_image_sized(&cache_dir, &track, size);
+                let _ = art_res_tx.send((key, image));
+            }
+        });
 
+        let muted_volume = if config.volume > 0.001 {
+            config.volume
+        } else {
+            0.7
+        };
         let folders = config.local_folders.clone();
         let scan_language = config.language;
         let is_scanning_local = !folders.is_empty();
@@ -222,7 +316,9 @@ impl MusicApp {
             theme,
             audio,
             player,
+            muted_volume,
             search_query: String::new(),
+            search_category: SearchCategory::All,
             queue_query: String::new(),
             queue_status: None,
             local_tracks: Vec::new(),
@@ -237,6 +333,10 @@ impl MusicApp {
             is_loading_cover: false,
             cover_tx,
             cover_rx,
+            art_cache: HashMap::new(),
+            art_pending: HashSet::new(),
+            art_req_tx,
+            art_res_rx,
             seeking: false,
             had_audio_error: false,
             config,
@@ -254,6 +354,21 @@ impl MusicApp {
             selected_playlist_id: None,
             playlist_playback_id: None,
             playlist_rename_input: None,
+            active_artist: None,
+            now_playing_open: false,
+            artist_status: None,
+            artist_source_filter: ArtistSourceFilter::All,
+            lyrics_copy_notice: None,
+            lyrics_visible: false,
+            lyrics_cache: HashMap::new(),
+            lyrics_loading_key: None,
+            lyrics_tx,
+            lyrics_rx,
+            artist_online_cache: HashMap::new(),
+            artist_online_pending: HashSet::new(),
+            artist_online_error: None,
+            artist_online_tx,
+            artist_online_rx,
             playlist_cover_cache: HashMap::new(),
             playlist_name_input: String::new(),
             playlist_add_track: None,
@@ -272,6 +387,8 @@ impl MusicApp {
             sc_results: Vec::new(),
             sc_searching: false,
             sc_status: None,
+            sc_search_request_id: 0,
+            sc_search_deadline: None,
             sc_search_tx,
             sc_search_rx,
             sc_cache_tx,
@@ -287,6 +404,8 @@ impl MusicApp {
             yt_status: None,
             yt_selected: None,
             yt_dlp_available: youtube::is_yt_dlp_available(),
+            yt_search_request_id: 0,
+            yt_search_deadline: None,
             yt_search_tx,
             yt_search_rx,
             yt_related_tx,
@@ -325,9 +444,20 @@ impl MusicApp {
         self.media_keys.request_position_refresh();
     }
 
+    /// Размер обложки текущего экрана: полноразмерная для Now Playing,
+    /// компактная для нижней панели.
+    fn current_cover_size(&self) -> u32 {
+        if self.now_playing_open {
+            covers::COVER_FULL_SIZE
+        } else {
+            covers::COVER_THUMB_SIZE
+        }
+    }
+
     /// Запускает фоновую загрузку обложки при смене текущего трека.
     fn ensure_cover_loading(&mut self, track: Option<&Track>) {
-        let key = track.map(track_cover_key);
+        let size = self.current_cover_size();
+        let key = track.map(|t| format!("{}|{size}", track_cover_key(t)));
         if key == self.cover_track_key {
             return;
         }
@@ -353,21 +483,24 @@ impl MusicApp {
         let cache_dir = self.config.cache_dir();
         self.is_loading_cover = true;
         std::thread::spawn(move || {
-            let image = covers::load_cover_image(&cache_dir, &track);
+            let image = covers::load_cover_image_sized(&cache_dir, &track, size);
             let _ = tx.send((request_id, image));
         });
     }
 
     fn drain_cover_events(&mut self, ctx: &egui::Context) {
+        let mut received = false;
         while let Ok((request_id, image)) = self.cover_rx.try_recv() {
             if request_id != self.cover_request_id {
                 continue;
             }
+            received = true;
             self.is_loading_cover = false;
             let has_cover = image.is_some();
+            let size = self.current_cover_size();
             self.current_cover = image.map(|image| {
                 ctx.load_texture(
-                    format!("cover_{request_id}"),
+                    format!("cover_{request_id}_{size}"),
                     image,
                     TextureOptions::LINEAR,
                 )
@@ -375,6 +508,223 @@ impl MusicApp {
             if has_cover {
                 self.media_metadata_dirty = true;
             }
+        }
+        if received {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Возвращает текстуру обложки из кэша и при необходимости ставит запрос
+    /// в фоновую очередь (дедупликация по ключу трека и размеру).
+    fn ensure_art_loaded(&mut self, track: &Track, size: u32) -> Option<TextureHandle> {
+        let key = art_key_for(track, size);
+        if let Some(texture) = self.art_cache.get(&key) {
+            return texture.clone();
+        }
+        if self.art_pending.insert(key.clone()) {
+            let cache_dir = self.config.cache_dir();
+            let _ = self.art_req_tx.send((key, cache_dir, track.clone(), size));
+        }
+        None
+    }
+
+    /// Забирает готовые обложки из фонового потока и обновляет текстуры.
+    fn drain_art(&mut self, ctx: &egui::Context) {
+        let mut received = false;
+        while let Ok((key, image)) = self.art_res_rx.try_recv() {
+            received = true;
+            self.art_pending.remove(&key);
+            let texture = image.map(|image| {
+                ctx.load_texture(
+                    format!("art_{key}"),
+                    image,
+                    TextureOptions::LINEAR,
+                )
+            });
+            if texture.is_some() {
+                self.media_metadata_dirty = true;
+            }
+            self.art_cache.insert(key, texture);
+        }
+        if self.art_cache.len() > 600 {
+            self.art_cache.clear();
+        }
+        if received {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Ставит в очередь фоновое получение текста для текущего трека.
+    fn ensure_now_playing_lyrics(&mut self) {
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        if !self.lyrics_visible {
+            return;
+        }
+        let key = lyrics::track_key(&track);
+        if self.lyrics_cache.contains_key(&key)
+            || self.lyrics_loading_key.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        self.lyrics_loading_key = Some(key.clone());
+        let tx = self.lyrics_tx.clone();
+        let artist = track.artist.clone();
+        let title = track.title.clone();
+        std::thread::spawn(move || {
+            let result = lyrics::fetch_lyrics(&artist, &title);
+            let _ = tx.send((key, result));
+        });
+    }
+
+    /// Забирает готовые тексты песен из фонового потока.
+    fn drain_lyrics_events(&mut self, ctx: &egui::Context) {
+        let mut received = false;
+        while let Ok((key, result)) = self.lyrics_rx.try_recv() {
+            received = true;
+            if self.lyrics_loading_key.as_deref() == Some(key.as_str()) {
+                self.lyrics_loading_key = None;
+            }
+            self.lyrics_cache.insert(key, result);
+        }
+        if received {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Устанавливает громкость и отправляет её в аудио-движок.
+    fn set_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.player.volume = volume;
+        let _ = self.audio.send(AudioCommand::SetVolume(volume));
+        self.error = None;
+    }
+
+    /// Переключает беззвучный режим, запоминая предыдущую громкость.
+    fn toggle_mute(&mut self) {
+        if self.player.volume > 0.001 {
+            self.muted_volume = self.player.volume;
+            self.set_volume(0.0);
+        } else {
+            let volume = if self.muted_volume > 0.001 {
+                self.muted_volume
+            } else {
+                0.7
+            };
+            self.set_volume(volume);
+        }
+    }
+
+    /// Изменяет громкость на `delta` (для клавиатуры).
+    fn nudge_volume(&mut self, delta: f32) {
+        let volume = (self.player.volume + delta).clamp(0.0, 1.0);
+        if volume > 0.001 {
+            self.muted_volume = volume;
+        }
+        self.set_volume(volume);
+    }
+
+    /// Глобальные горячие клавиши (только без активного поля ввода).
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        }) {
+            if self.now_playing_open {
+                self.now_playing_open = false;
+                self.lyrics_copy_notice = None;
+            } else if self.active_artist.is_some() {
+                self.active_artist = None;
+                self.artist_status = None;
+                self.artist_online_error = None;
+            } else if self.playlist_add_track.is_some() {
+                self.playlist_add_track = None;
+            } else {
+                self.active_input_tab = None;
+                ctx.memory_mut(|memory| {
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                });
+            }
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        }) {
+            self.toggle_play();
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+        }) {
+            let target = (self.player.position_secs - 5.0).max(0.0);
+            self.seek_to(target);
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+        }) {
+            let target = self.player.position_secs + 5.0;
+            self.seek_to(target);
+        }
+        let prev = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)
+                || input.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowLeft)
+        });
+        if prev {
+            self.skip(-1);
+        }
+        let next = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)
+                || input.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowRight)
+        });
+        if next {
+            self.skip(1);
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+        }) {
+            self.nudge_volume(0.05);
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+        }) {
+            self.nudge_volume(-0.05);
+        }
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::M)
+        }) {
+            self.toggle_mute();
+        }
+    }
+
+    /// Запускает отложенный онлайн-поиск после паузы ввода (debounce).
+    fn tick_online_search_debounce(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut yt_request = false;
+        let mut sc_request = false;
+        if let Some(deadline) = self.yt_search_deadline {
+            if now >= deadline {
+                self.yt_search_deadline = None;
+                yt_request = !self.yt_input.trim().is_empty();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
+        if let Some(deadline) = self.sc_search_deadline {
+            if now >= deadline {
+                self.sc_search_deadline = None;
+                sc_request = !self.sc_input.trim().is_empty();
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
+        if yt_request {
+            self.start_yt_search();
+        }
+        if sc_request {
+            self.start_sc_search();
         }
     }
 
@@ -443,14 +793,16 @@ impl MusicApp {
             }
         }
         match cache::remove_track_from_cache(&base, track, playing) {
-            Ok(true) => {
+            Ok(removed) => {
+                covers::remove_cover_for_track(&base, track);
+                self.art_cache.clear();
                 self.playlist_cover_cache.clear();
                 self.refresh_cache_stats();
-                t.status_track_removed_from_cache.to_owned()
-            }
-            Ok(false) => {
-                self.refresh_cache_stats();
-                t.status_track_not_cached.to_owned()
+                if removed {
+                    t.status_track_removed_from_cache.to_owned()
+                } else {
+                    t.status_track_not_cached.to_owned()
+                }
             }
             Err(err) => {
                 self.refresh_cache_stats();
@@ -473,6 +825,8 @@ impl MusicApp {
         let exclude = self.current_audio_path.as_deref();
         match cache::clear_all_cache(&base, exclude) {
             Ok((files, bytes)) => {
+                covers::clear_memory_covers();
+                self.art_cache.clear();
                 self.playlist_cover_cache.clear();
                 self.refresh_cache_stats();
                 self.cache_action_status = Some(
@@ -490,7 +844,102 @@ impl MusicApp {
         }
     }
 
-    /// Сохраняет текущие настройки в `config.json`.
+    /// Открывает страницу артиста и закрывает Now Playing, чтобы не перекрывал его.
+    fn open_artist(&mut self, artist: String, ctx: &egui::Context) {
+        let artist = artist.trim().to_owned();
+        if artist.is_empty() {
+            return;
+        }
+        let changed_artist = self.active_artist.as_deref() != Some(artist.as_str());
+        self.active_artist = Some(artist.clone());
+        self.artist_status = None;
+        self.now_playing_open = false;
+        self.lyrics_copy_notice = None;
+        if changed_artist {
+            self.artist_source_filter = ArtistSourceFilter::All;
+            self.artist_online_error = None;
+        }
+        self.ensure_artist_online(&artist, ctx);
+    }
+
+    /// Обеспечивает фоновую загрузку онлайн-треков артиста из SoundCloud и YouTube.
+    fn ensure_artist_online(&mut self, artist: &str, ctx: &egui::Context) {
+        let artist_key = normalize_artist_token(artist);
+        if self.artist_online_cache.contains_key(&artist_key)
+            || self.artist_online_pending.contains(&artist_key)
+            || self.artist_online_error.is_some()
+        {
+            return;
+        }
+        self.artist_online_pending.insert(artist_key.clone());
+        self.artist_online_error = None;
+        let artist_name = artist.trim().to_owned();
+        let cookies = self.yt_cookies();
+        let tx = self.artist_online_tx.clone();
+        let error_text = i18n::tr(self.config.language)
+            .online_load_failed
+            .to_owned();
+        std::thread::spawn(move || {
+            let sc = soundcloud::search_tracks(artist_name.clone(), 20).unwrap_or_default();
+            let yt = youtube::search_tracks(artist_name.clone(), 20, &cookies).unwrap_or_default();
+            let soundcloud = sc
+                .into_iter()
+                .map(|track| ArtistOnlineTrack { track, plays: None })
+                .collect::<Vec<_>>();
+            let youtube = yt
+                .into_iter()
+                .map(|track| ArtistOnlineTrack { track, plays: None })
+                .collect::<Vec<_>>();
+            let result = if soundcloud.is_empty() && youtube.is_empty() {
+                Err(error_text)
+            } else {
+                Ok(ArtistOnlineData {
+                    soundcloud,
+                    youtube,
+                })
+            };
+            let _ = tx.send((artist_key, result));
+        });
+        ctx.request_repaint();
+    }
+
+    /// Забирает результаты фоновой загрузки онлайн-треков артиста.
+    fn drain_artist_online(&mut self, ctx: &egui::Context) {
+        let mut received = false;
+        while let Ok((key, result)) = self.artist_online_rx.try_recv() {
+            received = true;
+            self.artist_online_pending.remove(&key);
+            match result {
+                Ok(data) => {
+                    self.artist_online_cache.insert(key, data);
+                    self.artist_online_error = None;
+                }
+                Err(message) => {
+                    let active = self
+                        .active_artist
+                        .as_deref()
+                        .map(normalize_artist_token)
+                        .is_some_and(|active| active == key);
+                    if active {
+                        self.artist_online_error = Some(message);
+                    }
+                }
+            }
+        }
+        if received {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Сбрасывает ошибку и повторно запускает загрузку онлайн-треков.
+    fn retry_artist_online(&mut self, artist: &str, ctx: &egui::Context) {
+        let key = normalize_artist_token(artist);
+        self.artist_online_cache.remove(&key);
+        self.artist_online_pending.remove(&key);
+        self.artist_online_error = None;
+        self.ensure_artist_online(artist, ctx);
+    }
+
     fn persist_config(&mut self) {
         self.config.volume = self.player.volume;
         self.config.shuffle = self.player.shuffle;
@@ -761,6 +1210,9 @@ impl MusicApp {
             }
             self.player.active_tab = tab;
         }
+        self.active_artist = None;
+        self.artist_status = None;
+        self.artist_online_error = None;
     }
 
     fn yt_cookies(&self) -> youtube::YtDlpCookies {
@@ -778,21 +1230,21 @@ impl MusicApp {
             self.yt_status = Some(t.status_empty_query.to_owned());
             return;
         }
-        if self.is_searching {
-            return;
-        }
         self.yt_dlp_available = youtube::is_yt_dlp_available();
         if !self.yt_dlp_available {
             self.yt_status = Some(t.status_ytdlp_missing.to_owned());
             return;
         }
+        self.yt_search_deadline = None;
+        self.yt_search_request_id = self.yt_search_request_id.wrapping_add(1);
+        let request_id = self.yt_search_request_id;
         self.is_searching = true;
         self.yt_status = Some(t.status_searching.to_owned());
         let cookies = self.yt_cookies();
         let tx = self.yt_search_tx.clone();
         std::thread::spawn(move || {
             let result = youtube::search_tracks(query, 20, &cookies);
-            let _ = tx.send(result);
+            let _ = tx.send((request_id, result));
         });
     }
 
@@ -809,7 +1261,10 @@ impl MusicApp {
     }
 
     fn drain_yt_events(&mut self) {
-        while let Ok(result) = self.yt_search_rx.try_recv() {
+        while let Ok((request_id, result)) = self.yt_search_rx.try_recv() {
+            if request_id != self.yt_search_request_id {
+                continue;
+            }
             self.is_searching = false;
             match result {
                 Ok(tracks) => {
@@ -872,24 +1327,27 @@ impl MusicApp {
             self.sc_status = Some(t.status_empty_query.to_owned());
             return;
         }
-        if self.sc_searching {
-            return;
-        }
         if !youtube::is_yt_dlp_available() {
             self.sc_status = Some(t.status_ytdlp_missing.to_owned());
             return;
         }
+        self.sc_search_deadline = None;
+        self.sc_search_request_id = self.sc_search_request_id.wrapping_add(1);
+        let request_id = self.sc_search_request_id;
         self.sc_searching = true;
         self.sc_status = Some(t.status_searching.to_owned());
         let tx = self.sc_search_tx.clone();
         std::thread::spawn(move || {
             let result = soundcloud::search_tracks(query, 20);
-            let _ = tx.send(result);
+            let _ = tx.send((request_id, result));
         });
     }
 
     fn drain_sc_events(&mut self) {
-        while let Ok(result) = self.sc_search_rx.try_recv() {
+        while let Ok((request_id, result)) = self.sc_search_rx.try_recv() {
+            if request_id != self.sc_search_request_id {
+                continue;
+            }
             self.sc_searching = false;
             match result {
                 Ok(tracks) => {
@@ -984,7 +1442,17 @@ impl MusicApp {
             TrackList::Queue => self.queue.clone(),
             TrackList::Playlist => self.playlist_playback_tracks(),
             TrackList::History => self.history.clone(),
+            TrackList::Artist => self
+                .active_artist
+                .clone()
+                .map(|artist| self.artist_matching_tracks(&artist))
+                .unwrap_or_default(),
         };
+        self.play_track_from_vec(tracks, index);
+    }
+
+    /// Запускает трек по индексу в заданном снимке списка треков.
+    fn play_track_from_vec(&mut self, tracks: Vec<Track>, index: usize) {
         let Some(track) = tracks.get(index).cloned() else {
             return;
         };
@@ -1001,11 +1469,63 @@ impl MusicApp {
         self.play_current();
     }
 
+    /// Локальные треки, относящиеся к артисту.
+    fn artist_matching_tracks(&self, artist: &str) -> Vec<Track> {
+        self.local_tracks
+            .iter()
+            .filter(|track| artist_matches(&track.artist, artist))
+            .cloned()
+            .collect()
+    }
+
+    /// Полный список воспроизведения артиста: локальные + популярные онлайн.
+    fn artist_playback_tracks(&self, artist: &str) -> Vec<Track> {
+        let local = self.artist_matching_tracks(artist);
+        let key = normalize_artist_token(artist);
+        let mut tracks: Vec<Track> = local.clone();
+        if let Some(data) = self.artist_online_cache.get(&key) {
+            let mut seen: HashSet<String> = local.iter().map(track_identity).collect();
+            for entry in combined_online_tracks(data) {
+                if !seen.insert(track_identity(&entry.track)) {
+                    continue;
+                }
+                if local.iter().any(|existing| same_song(existing, &entry.track)) {
+                    continue;
+                }
+                tracks.push(entry.track);
+            }
+        }
+        tracks
+    }
+
+    /// Запускает все треки артиста (локальные + онлайн).
+    fn play_artist_all(&mut self, artist: &str) {
+        let tracks = self.artist_playback_tracks(artist);
+        if tracks.is_empty() {
+            return;
+        }
+        self.stop_audio();
+        self.playlist_playback_id = None;
+        self.queue = tracks.clone();
+        self.player.playlist = tracks;
+        self.player.current_track = Some(0);
+        self.play_current();
+    }
+
+    /// Запускает выбранный онлайн-трек на странице артиста.
+    fn play_artist_online_tracks(&mut self, tracks: Vec<Track>, index: usize) {
+        self.playlist_playback_id = None;
+        self.play_track_from_vec(tracks, index);
+    }
+
     /// Забирает события из аудио-потока (позиция, конец трека, ошибка).
     fn drain_audio_events(&mut self) {
         while let Some(event) = self.audio.poll_event() {
             match event {
                 AudioEvent::Position(position) => {
+                    if self.seeking {
+                        continue;
+                    }
                     let duration = self
                         .player
                         .current_track
@@ -1213,32 +1733,23 @@ impl MusicApp {
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     let cover_size = egui::vec2(56.0, 56.0);
-                                    if let Some(texture) = &cover_texture {
-                                        ui.add(
-                                            egui::Image::new(
-                                                egui::load::SizedTexture::new(
-                                                    texture.id(),
-                                                    cover_size,
-                                                ),
-                                            )
-                                            .fit_to_exact_size(cover_size)
-                                            .rounding(Rounding::same(theme.radius_md())),
-                                        );
-                                    } else {
-                                        Frame::none()
-                                            .fill(theme.surface)
-                                            .stroke(theme.border_stroke())
-                                            .rounding(Rounding::same(theme.radius_md()))
-                                            .show(ui, |ui| {
-                                                ui.add_sized(
-                                                    [56.0, 56.0],
-                                                    Label::new(
-                                                        RichText::new("♪")
-                                                            .size(24.0)
-                                                            .color(theme.text_muted),
-                                                    ),
-                                                );
-                                            });
+                                    let (cover_rect, cover_response) = ui.allocate_exact_size(
+                                        cover_size,
+                                        Sense::click(),
+                                    );
+                                    paint_cover_rect(
+                                        ui,
+                                        cover_rect,
+                                        cover_texture.as_ref(),
+                                        &theme,
+                                        "♪",
+                                        24.0,
+                                    );
+                                    if cover_response.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    if cover_response.clicked() && current.is_some() {
+                                        self.now_playing_open = true;
                                     }
 
                                     ui.add_space(4.0);
@@ -1250,7 +1761,7 @@ impl MusicApp {
                                         Layout::top_down(Align::LEFT),
                                         |ui| {
                                             ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.add(
+                                            let title_response = ui.add(
                                                 Label::new(
                                                     RichText::new(title)
                                                         .size(14.0)
@@ -1260,7 +1771,16 @@ impl MusicApp {
                                                 .selectable(false)
                                                 .truncate(),
                                             );
-                                            ui.add(
+                                            let title_click =
+                                                title_response.interact(Sense::click());
+                                            if title_click.hovered() {
+                                                ui.ctx()
+                                                    .set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+                                            if title_click.clicked() && current.is_some() {
+                                                self.now_playing_open = true;
+                                            }
+                                            let artist_response = ui.add(
                                                 Label::new(
                                                     RichText::new(artist)
                                                         .size(12.0)
@@ -1269,6 +1789,20 @@ impl MusicApp {
                                                 .selectable(false)
                                                 .truncate(),
                                             );
+                                            let artist_click =
+                                                artist_response.interact(Sense::click());
+                                            if artist_click.hovered() && current.is_some() {
+                                                ui.ctx()
+                                                    .set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+                                            if artist_click.clicked() {
+                                                if let Some(track) = current.as_ref() {
+                                                    self.open_artist(
+                                                        track.artist.clone(),
+                                                        ui.ctx(),
+                                                    );
+                                                }
+                                            }
                                         },
                                     );
                                 },
@@ -1398,28 +1932,30 @@ impl MusicApp {
                                             let time_w = 96.0;
                                             let slider_w =
                                                 (ui.available_width() - time_w - 16.0).max(80.0);
-                                            ui.spacing_mut().slider_width = slider_w;
 
                                             let duration = duration_secs.max(1) as f32;
                                             let mut position =
                                                 self.player.position_secs.clamp(0.0, duration);
-                                            let response = ui.add(
-                                                Slider::new(&mut position, 0.0..=duration)
-                                                    .show_value(false),
+                                            let (response, changed) = thin_scrubber(
+                                                ui,
+                                                &theme,
+                                                &mut position,
+                                                0.0,
+                                                duration,
+                                                slider_w,
+                                                20.0,
                                             );
 
-                                            if response.dragged() {
-                                                self.seeking = true;
-                                                self.player.position_secs = position;
+                                            if response.dragged() || changed {
+                                                if response.dragged() {
+                                                    self.seeking = true;
+                                                    self.player.position_secs = position;
+                                                }
                                             }
                                             if response.drag_stopped() {
                                                 self.seeking = false;
                                                 self.seek_to(position);
-                                            }
-                                            if response.changed()
-                                                && !response.dragged()
-                                                && !response.drag_stopped()
-                                            {
+                                            } else if changed && !response.dragged() {
                                                 self.seeking = false;
                                                 self.seek_to(position);
                                             }
@@ -1455,19 +1991,21 @@ impl MusicApp {
                                 egui::vec2(volume_col_w, volume_col_h),
                                 Layout::right_to_left(Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().slider_width = 120.0;
-                                    let volume = ui.add(
-                                        Slider::new(&mut self.player.volume, 0.0..=1.0)
-                                            .show_value(false),
+                                    let mut volume = self.player.volume;
+                                    let (volume_response, volume_changed) = thin_scrubber(
+                                        ui,
+                                        &theme,
+                                        &mut volume,
+                                        0.0,
+                                        1.0,
+                                        120.0,
+                                        20.0,
                                     );
-                                    if volume.changed() {
-                                        let _ = self
-                                            .audio
-                                            .send(AudioCommand::SetVolume(self.player.volume));
-                                        self.error = None;
+                                    if volume_changed {
+                                        self.set_volume(volume);
                                     }
-                                    if volume.drag_stopped()
-                                        || (volume.changed() && !volume.dragged())
+                                    if volume_response.drag_stopped()
+                                        || (volume_changed && !volume_response.dragged())
                                     {
                                         self.persist_config();
                                     }
@@ -1479,14 +2017,20 @@ impl MusicApp {
                                     } else {
                                         "🔊"
                                     };
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(icon)
-                                                .size(16.0)
-                                                .color(theme.text_muted),
+                                    let icon_response = ui
+                                        .add(
+                                            Label::new(
+                                                RichText::new(icon)
+                                                    .size(16.0)
+                                                    .color(theme.text_muted),
+                                            )
+                                            .selectable(false),
                                         )
-                                        .selectable(false),
-                                    );
+                                        .interact(Sense::click())
+                                        .on_hover_text(t.mute);
+                                    if icon_response.clicked() {
+                                        self.toggle_mute();
+                                    }
                                 },
                             );
                         });
@@ -1587,6 +2131,10 @@ impl MusicApp {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                if self.active_artist.is_some() {
+                    self.artist_page_ui(ui);
+                    return;
+                }
                 let tab = self.player.active_tab;
 
                 ui.add(
@@ -1674,6 +2222,770 @@ impl MusicApp {
             });
     }
 
+    /// Полноэкранный экран Now Playing.
+    fn now_playing_overlay(&mut self, ctx: &egui::Context) {
+        let theme = self.theme.clone();
+        let t = i18n::tr(self.config.language);
+        let cover_texture = self.current_cover.clone();
+        let current = self.current_track().cloned();
+        if self.lyrics_visible {
+            self.ensure_now_playing_lyrics();
+        }
+        let lyrics_key = current.as_ref().map(lyrics::track_key);
+        let lyrics_text: Option<String> = if self.lyrics_visible {
+            lyrics_key
+                .as_deref()
+                .and_then(|key| self.lyrics_cache.get(key))
+                .and_then(|entry| entry.as_ref())
+                .filter(|text| !text.trim().is_empty())
+                .cloned()
+        } else {
+            None
+        };
+        let lyrics_status: Option<&'static str> = if !self.lyrics_visible {
+            None
+        } else if lyrics_text.is_some() {
+            None
+        } else if let Some(key) = lyrics_key.as_deref() {
+            if self.lyrics_loading_key.as_deref() == Some(key)
+                || !self.lyrics_cache.contains_key(key)
+            {
+                Some(t.lyrics_loading)
+            } else {
+                Some(t.no_lyrics_found)
+            }
+        } else {
+            None
+        };
+        let show_lyrics = self.lyrics_visible && lyrics_text.is_some();
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .fill(theme.bg_primary)
+                    .inner_margin(Margin::same(24.0)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+
+                let mut close_requested = false;
+                let mut back_requested = false;
+                let mut lyrics_toggled = false;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.now_playing)
+                                .size(22.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_button = Button::new(
+                            RichText::new("×").size(18.0).color(theme.text_muted),
+                        )
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui.add(close_button).on_hover_text(t.close).clicked() {
+                            close_requested = true;
+                        }
+                        let back_button = Button::new(
+                            RichText::new(t.back).size(13.0).color(theme.text_muted),
+                        )
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui.add(back_button).clicked() {
+                            back_requested = true;
+                        }
+                        let toggle = ui.checkbox(
+                            &mut self.lyrics_visible,
+                            RichText::new(t.lyrics).size(13.0).color(theme.text_primary),
+                        );
+                        if toggle.changed() {
+                            lyrics_toggled = true;
+                        }
+                    });
+                });
+
+                if close_requested || back_requested {
+                    self.now_playing_open = false;
+                    self.lyrics_copy_notice = None;
+                }
+                if lyrics_toggled {
+                    self.lyrics_copy_notice = None;
+                    if self.lyrics_visible {
+                        self.ensure_now_playing_lyrics();
+                    }
+                }
+                if let Some(status) = lyrics_status {
+                    ui.add(
+                        Label::new(
+                            RichText::new(status)
+                                .size(12.0)
+                                .color(theme.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                }
+                if let Some(notice) = self.lyrics_copy_notice.clone() {
+                    ui.add(
+                        Label::new(
+                            RichText::new(notice)
+                                .size(12.0)
+                                .color(theme.accent),
+                        )
+                        .selectable(false),
+                    );
+                }
+                ui.add_space(10.0);
+
+                let Some(track) = current.as_ref() else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.now_playing_none)
+                                    .size(16.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                    return;
+                };
+
+                if show_lyrics {
+                    let text = lyrics_text.clone().unwrap_or_default();
+                    ui.columns(2, |cols| {
+                        self.now_playing_track_panel(
+                            &mut cols[0],
+                            &theme,
+                            t,
+                            track,
+                            cover_texture.as_ref(),
+                        );
+                        self.now_playing_lyrics_panel(&mut cols[1], &theme, t, &text);
+                    });
+                } else {
+                    self.now_playing_track_panel(
+                        ui,
+                        &theme,
+                        t,
+                        track,
+                        cover_texture.as_ref(),
+                    );
+                }
+            });
+    }
+
+    /// Левая/центральная колонка Now Playing: квадратная обложка, инфо,
+    /// Prev/Play-Pause/Next, скраббер позиции и компактная громкость.
+    fn now_playing_track_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        t: &i18n::Strings,
+        track: &Track,
+        cover: Option<&TextureHandle>,
+    ) {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+
+        // Квадратная обложка строго по центру, без широкой рамки на всю ширину.
+        let available = ui.available_width().max(120.0);
+        let max_side = ui.available_height().clamp(120.0, 360.0);
+        let side = (available.min(max_side) * 0.78).clamp(120.0, 320.0);
+        ui.horizontal(|ui| {
+            let pad = ((ui.available_width() - side) * 0.5).max(0.0);
+            ui.add_space(pad);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
+            let placeholder = artist_initials(&track.artist);
+            paint_cover_rect(
+                ui,
+                rect,
+                cover,
+                theme,
+                &placeholder,
+                (side * 0.18).clamp(24.0, 56.0),
+            );
+        });
+        ui.add_space(10.0);
+
+        ui.vertical_centered(|ui| {
+            ui.add(
+                Label::new(
+                    RichText::new(&track.title)
+                        .size(20.0)
+                        .strong()
+                        .color(theme.text_primary),
+                )
+                .selectable(false)
+                .wrap(),
+            );
+            let artist_response = ui.add(
+                Label::new(
+                    RichText::new(&track.artist)
+                        .size(14.0)
+                        .color(theme.accent),
+                )
+                .selectable(false),
+            );
+            let artist_click = artist_response.interact(Sense::click());
+            if artist_click.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if artist_click.clicked() {
+                let artist = track.artist.clone();
+                self.open_artist(artist, ui.ctx());
+            }
+            let source_label = match &track.source {
+                TrackSource::Local(_) => t.tab_local,
+                TrackSource::YouTube(_) => t.tab_youtube,
+                TrackSource::SoundCloud { .. } => t.tab_soundcloud,
+            };
+            ui.add(
+                Label::new(
+                    RichText::new(source_label)
+                        .size(11.5)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+        });
+        ui.add_space(14.0);
+
+        // Управление только Prev / Play-Pause / Next (без Stop и Repeat).
+        ui.horizontal(|ui| {
+            let total = 30.0 + 40.0 + 30.0 + 2.0 * 8.0;
+            let pad = ((ui.available_width() - total) * 0.5).max(0.0);
+            ui.add_space(pad);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let prev = ui
+                .add_sized(
+                    [30.0, 30.0],
+                    Button::new(RichText::new("⏮").size(15.0).color(theme.text_primary))
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm())),
+                )
+                .on_hover_text(t.prev);
+            if prev.clicked() {
+                self.skip(-1);
+            }
+            let play_glyph = if self.player.is_playing { "⏸" } else { "▶" };
+            let play = ui
+                .add_sized(
+                    [40.0, 40.0],
+                    Button::new(RichText::new(play_glyph).size(18.0).color(Color32::WHITE))
+                        .fill(theme.accent)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_pill())),
+                )
+                .on_hover_text(t.play_pause_tooltip);
+            if play.clicked() {
+                self.toggle_play();
+            }
+            let next = ui
+                .add_sized(
+                    [30.0, 30.0],
+                    Button::new(RichText::new("⏭").size(15.0).color(theme.text_primary))
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm())),
+                )
+                .on_hover_text(t.next);
+            if next.clicked() {
+                self.skip(1);
+            }
+        });
+        ui.add_space(12.0);
+
+        // Скреббер позиции.
+        let duration_secs = track.duration_secs;
+        let duration = duration_secs.max(1) as f32;
+        let mut position = self.player.position_secs.clamp(0.0, duration);
+        let slider_w = (ui.available_width() * 0.72).clamp(160.0, 520.0);
+        ui.horizontal(|ui| {
+            let total = slider_w + 108.0;
+            let pad = ((ui.available_width() - total) * 0.5).max(0.0);
+            ui.add_space(pad);
+            ui.add(
+                Label::new(
+                    RichText::new(format_time(self.player.position_secs as u32))
+                        .size(12.0)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+            let (response, changed) =
+                thin_scrubber(ui, theme, &mut position, 0.0, duration, slider_w, 20.0);
+            if response.dragged() {
+                self.seeking = true;
+                self.player.position_secs = position;
+            }
+            if response.drag_stopped() {
+                self.seeking = false;
+                self.seek_to(position);
+            } else if changed && !response.dragged() {
+                self.seeking = false;
+                self.seek_to(position);
+            }
+            ui.add(
+                Label::new(
+                    RichText::new(format_time(duration_secs))
+                        .size(12.0)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+        });
+        ui.add_space(4.0);
+
+        // Компактный слайдер громкости.
+        ui.horizontal(|ui| {
+            let total = 120.0 + 40.0 + 80.0;
+            let pad = ((ui.available_width() - total) * 0.5).max(0.0);
+            ui.add_space(pad);
+            let icon = if self.player.volume <= 0.001 {
+                "🔇"
+            } else if self.player.volume < 0.5 {
+                "🔉"
+            } else {
+                "🔊"
+            };
+            let icon_response = ui
+                .add(
+                    Label::new(
+                        RichText::new(icon)
+                            .size(15.0)
+                            .color(theme.text_muted),
+                    )
+                    .selectable(false),
+                )
+                .interact(Sense::click())
+                .on_hover_text(t.mute);
+            if icon_response.clicked() {
+                self.toggle_mute();
+            }
+            let mut volume = self.player.volume;
+            let (response, changed) =
+                thin_scrubber(ui, theme, &mut volume, 0.0, 1.0, 120.0, 18.0);
+            if changed {
+                self.set_volume(volume);
+            }
+            if response.drag_stopped() || (changed && !response.dragged()) {
+                self.persist_config();
+            }
+            ui.add(
+                Label::new(
+                    RichText::new(t.volume)
+                        .size(11.0)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+        });
+    }
+
+    /// Правая колонка Lyrics: заголовок, копирование и прокручиваемый текст.
+    fn now_playing_lyrics_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        t: &i18n::Strings,
+        text: &str,
+    ) {
+        Frame::none()
+            .fill(theme.surface)
+            .stroke(theme.border_stroke())
+            .rounding(Rounding::same(theme.radius_md()))
+            .inner_margin(Margin::same(12.0))
+            .show(ui, |ui| {
+                ui.set_min_height(200.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.lyrics)
+                                .size(15.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let copy_button = Button::new(
+                            RichText::new(t.copy)
+                                .size(12.0)
+                                .color(theme.accent),
+                        )
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui.add(copy_button).clicked() {
+                            ui.ctx().copy_text(text.to_owned());
+                            self.lyrics_copy_notice = Some(t.lyrics_copied.to_owned());
+                        }
+                    });
+                });
+                ui.separator();
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in text.lines() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(line)
+                                        .size(13.0)
+                                        .color(theme.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+    }
+
+    /// Страница артиста: шапка, фильтр источников, локальные и онлайн-треки.
+    fn artist_page_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(artist) = self.active_artist.clone() else {
+            return;
+        };
+        let theme = self.theme.clone();
+        let language = self.config.language;
+        let t = i18n::tr(language);
+        let artist_key = normalize_artist_token(&artist);
+
+        self.ensure_artist_online(&artist, ui.ctx());
+
+        let local_tracks = self.artist_matching_tracks(&artist);
+        let playable_tracks = self.artist_playback_tracks(&artist);
+        let online_data = self.artist_online_cache.get(&artist_key).cloned();
+        let online_loading = self.artist_online_pending.contains(&artist_key);
+        let online_error = self.artist_online_error.clone();
+        let source_filter = self.artist_source_filter;
+        let all_online = online_data
+            .as_ref()
+            .map(combined_online_tracks)
+            .unwrap_or_default();
+        let filtered_online: Vec<ArtistOnlineTrack> = match source_filter {
+            ArtistSourceFilter::All => all_online,
+            ArtistSourceFilter::SoundCloud => online_data
+                .as_ref()
+                .map(|data| data.soundcloud.clone())
+                .unwrap_or_default(),
+            ArtistSourceFilter::YouTube => online_data
+                .as_ref()
+                .map(|data| data.youtube.clone())
+                .unwrap_or_default(),
+            ArtistSourceFilter::Library => Vec::new(),
+        };
+        let online_in_library: Vec<bool> = filtered_online
+            .iter()
+            .map(|entry| track_in_library(&entry.track, &self.local_tracks))
+            .collect();
+
+        let mut artist_cover = None;
+        if let Some(track) = playable_tracks.first() {
+            artist_cover = self.ensure_art_loaded(track, covers::PLAYLIST_COVER_SIZE);
+        }
+        let mut online_covers: Vec<Option<TextureHandle>> =
+            Vec::with_capacity(filtered_online.len());
+        for entry in &filtered_online {
+            online_covers.push(
+                self.ensure_art_loaded(&entry.track, covers::PLAYLIST_COVER_SIZE),
+            );
+        }
+
+        let total_secs: u64 = playable_tracks
+            .iter()
+            .map(|track| track.duration_secs as u64)
+            .sum();
+        let current_source = self.current_track().map(|track| track.source.clone());
+        let is_playing = self.player.is_playing;
+        let cache_dir = self.config.cache_dir();
+        let status = self.artist_status.clone();
+
+        let mut back_clicked = false;
+        let mut play_all_clicked = false;
+        let mut retry_clicked = false;
+        let mut new_filter: Option<ArtistSourceFilter> = None;
+        let mut local_actions = RowActions::default();
+        let mut online_actions = RowActions::default();
+
+        ScrollArea::vertical()
+            .id_salt("artist_page_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.horizontal(|ui| {
+                    let back = Button::new(
+                        RichText::new(t.back)
+                            .size(13.0)
+                            .color(theme.text_muted),
+                    )
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(theme.radius_sm()));
+                    if ui.add(back).clicked() {
+                        back_clicked = true;
+                    }
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.artist)
+                                .size(12.5)
+                                .strong()
+                                .color(theme.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(12.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (filter, label) in [
+                        (ArtistSourceFilter::All, t.all),
+                        (ArtistSourceFilter::Library, t.library),
+                        (ArtistSourceFilter::SoundCloud, t.tab_soundcloud),
+                        (ArtistSourceFilter::YouTube, t.tab_youtube),
+                    ] {
+                        if filter_chip(ui, &theme, label, source_filter == filter) {
+                            new_filter = Some(filter);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    let cover_size = 104.0;
+                    let (cover_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(cover_size, cover_size),
+                        Sense::hover(),
+                    );
+                    paint_cover_rect(
+                        ui,
+                        cover_rect,
+                        artist_cover.as_ref(),
+                        &theme,
+                        &artist_initials(&artist),
+                        40.0,
+                    );
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&artist)
+                                    .size(28.0)
+                                    .strong()
+                                    .color(theme.text_primary),
+                            )
+                            .selectable(false)
+                            .truncate(),
+                        );
+                        let count = t
+                            .tracks_count
+                            .replace("{count}", &playable_tracks.len().to_string());
+                        let stats = format!("{count} · {}", format_total_duration(total_secs));
+                        ui.add(
+                            Label::new(
+                                RichText::new(stats)
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                        let play_all_button = Button::new(
+                            RichText::new(t.play_all)
+                                .size(13.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme.accent)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui
+                            .add_enabled(!playable_tracks.is_empty(), play_all_button)
+                            .clicked()
+                        {
+                            play_all_clicked = true;
+                        }
+                    });
+                });
+
+                if let Some(status) = status.as_deref() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(status)
+                                .size(12.5)
+                                .color(theme.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                }
+
+                let show_library = matches!(
+                    source_filter,
+                    ArtistSourceFilter::All | ArtistSourceFilter::Library
+                );
+                let show_popular = source_filter != ArtistSourceFilter::Library;
+
+                if show_library {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.in_library)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    if local_tracks.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.playlist_empty)
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        local_actions = render_track_rows(
+                            ui,
+                            &theme,
+                            language,
+                            &cache_dir,
+                            &local_tracks,
+                            current_source.as_ref(),
+                            is_playing,
+                        );
+                    }
+                }
+
+                if show_popular {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.popular)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    if filtered_online.is_empty() {
+                        if online_loading {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t.loading_online_tracks)
+                                        .size(13.0)
+                                        .color(theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else {
+                            let message = online_error
+                                .as_deref()
+                                .unwrap_or(t.no_online_tracks);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(message)
+                                            .size(13.0)
+                                            .color(theme.text_muted),
+                                    )
+                                    .selectable(false),
+                                );
+                                if online_error.is_some() {
+                                    let retry = Button::new(
+                                        RichText::new(t.retry)
+                                            .size(12.5)
+                                            .color(theme.accent),
+                                    )
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(theme.radius_sm()));
+                                    if ui.add(retry).clicked() {
+                                        retry_clicked = true;
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        online_actions = render_online_artist_rows(
+                            ui,
+                            &theme,
+                            language,
+                            &filtered_online,
+                            &online_covers,
+                            &online_in_library,
+                            current_source.as_ref(),
+                            is_playing,
+                        );
+                        if online_loading {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t.loading_online_tracks)
+                                        .size(12.0)
+                                        .color(theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                    }
+                }
+            });
+
+        if back_clicked {
+            self.active_artist = None;
+            self.artist_status = None;
+            self.artist_online_error = None;
+            return;
+        }
+        if let Some(filter) = new_filter {
+            self.artist_source_filter = filter;
+            return;
+        }
+        if retry_clicked {
+            self.retry_artist_online(&artist, ui.ctx());
+            return;
+        }
+        if let Some(next_artist) = local_actions.artist {
+            self.open_artist(next_artist, ui.ctx());
+            return;
+        }
+        if let Some(next_artist) = online_actions.artist {
+            self.open_artist(next_artist, ui.ctx());
+            return;
+        }
+        if play_all_clicked {
+            self.play_artist_all(&artist);
+            return;
+        }
+        if let Some(index) = local_actions.remove_from_cache {
+            if let Some(track) = local_tracks.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.artist_status = Some(status);
+            }
+        } else if let Some(index) = local_actions.add_to_playlist {
+            if let Some(track) = local_tracks.get(index).cloned() {
+                self.playlist_add_track = Some(track);
+            }
+        } else if let Some(index) = local_actions.play {
+            self.select_track_from(TrackList::Artist, index);
+        }
+        if let Some(index) = online_actions.add_to_playlist {
+            if let Some(entry) = filtered_online.get(index) {
+                self.playlist_add_track = Some(entry.track.clone());
+            }
+        } else if let Some(index) = online_actions.play {
+            let tracks: Vec<Track> = filtered_online
+                .iter()
+                .map(|entry| entry.track.clone())
+                .collect();
+            self.play_artist_online_tracks(tracks, index);
+        }
+    }
+
     fn library_tab_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme.clone();
         let language = self.config.language;
@@ -1686,9 +2998,25 @@ impl MusicApp {
             &mut self.active_input_tab,
             Tab::Library,
         );
-        ui.add_space(20.0);
+        ui.add_space(8.0);
 
-        if self.local_tracks.is_empty() {
+        // Категории поиска: All / Tracks / Artists / Playlists.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (category, label) in [
+                (SearchCategory::All, t.all),
+                (SearchCategory::Tracks, t.tracks),
+                (SearchCategory::Artists, t.artists),
+                (SearchCategory::Playlists, t.playlists),
+            ] {
+                if filter_chip(ui, &theme, label, self.search_category == category) {
+                    self.search_category = category;
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        if self.local_tracks.is_empty() && self.playlists.is_empty() {
             if self.is_scanning_local {
                 empty_state(ui, t.scanning_folders);
             } else {
@@ -1697,29 +3025,255 @@ impl MusicApp {
             return;
         }
 
+        let query = normalize_search_query(&self.search_query);
+        let category = self.search_category;
+
+        let mut scored_tracks: Vec<(i32, Track)> = self
+            .local_tracks
+            .iter()
+            .filter_map(|track| {
+                let score = if query.is_empty() {
+                    0
+                } else {
+                    rank_track(track, &query)
+                };
+                (query.is_empty() || score > 0).then(|| (score, track.clone()))
+            })
+            .collect();
+        if !query.is_empty() {
+            scored_tracks.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+            });
+        }
+        let display_tracks: Vec<Track> = scored_tracks
+            .into_iter()
+            .map(|(_, track)| track)
+            .collect();
+
+        let mut scored_artists: Vec<(i32, String)> = Vec::new();
+        let mut seen_artists = HashSet::new();
+        for track in &self.local_tracks {
+            let name = track.artist.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let key = normalize_artist_token(name);
+            let score = if query.is_empty() {
+                0
+            } else {
+                rank_name(name, &query)
+            };
+            if (query.is_empty() || score > 0) && seen_artists.insert(key) {
+                scored_artists.push((score, name.to_owned()));
+            }
+        }
+        if !query.is_empty() {
+            scored_artists.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            });
+        }
+        let display_artists: Vec<String> =
+            scored_artists.into_iter().map(|(_, name)| name).collect();
+
+        let mut scored_playlists: Vec<(i32, String, String, usize)> = self
+            .playlists
+            .iter()
+            .filter_map(|playlist| {
+                let score = if query.is_empty() {
+                    0
+                } else {
+                    rank_name(&playlist.name, &query)
+                };
+                (query.is_empty() || score > 0).then(|| {
+                    (
+                        score,
+                        playlist.id.clone(),
+                        playlist.name.clone(),
+                        playlist.tracks.len(),
+                    )
+                })
+            })
+            .collect();
+        if !query.is_empty() {
+            scored_playlists.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
+            });
+        }
+        let display_playlists: Vec<(String, String, usize)> = scored_playlists
+            .into_iter()
+            .map(|(_, id, name, count)| (id, name, count))
+            .collect();
+
+        let show_tracks = matches!(category, SearchCategory::All | SearchCategory::Tracks);
+        let show_artists = matches!(category, SearchCategory::All | SearchCategory::Artists);
+        let show_playlists = matches!(category, SearchCategory::All | SearchCategory::Playlists);
+
         let current_source = self.current_track().map(|track| track.source.clone());
         let cache_dir = self.config.cache_dir();
+        let is_playing = self.player.is_playing;
         let mut actions = RowActions::default();
+        let mut clicked_artist: Option<String> = None;
+        let mut clicked_playlist: Option<String> = None;
+
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                actions = render_track_rows(
-                    ui,
-                    &theme,
-                    language,
-                    &cache_dir,
-                    &self.local_tracks,
-                    current_source.as_ref(),
-                    self.player.is_playing,
-                );
+                if show_tracks {
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.tracks)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    if display_tracks.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.nothing_found)
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        actions = render_track_rows(
+                            ui,
+                            &theme,
+                            language,
+                            &cache_dir,
+                            &display_tracks,
+                            current_source.as_ref(),
+                            is_playing,
+                        );
+                    }
+                    ui.add_space(10.0);
+                }
+                if show_artists {
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.artists)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    if display_artists.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.nothing_found)
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for name in &display_artists {
+                                let button = Button::new(
+                                    RichText::new(name)
+                                        .size(13.0)
+                                        .color(theme.text_primary),
+                                )
+                                .fill(theme.surface)
+                                .stroke(theme.border_stroke())
+                                .rounding(Rounding::same(theme.radius_sm()));
+                                if ui
+                                    .add(button)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    clicked_artist = Some(name.clone());
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(10.0);
+                }
+                if show_playlists {
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.playlists)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    if display_playlists.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.nothing_found)
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        for (id, name, count) in &display_playlists {
+                            let count_label = t
+                                .tracks_count
+                                .replace("{count}", &count.to_string());
+                            let label = format!("{name} · {count_label}");
+                            let button = Button::new(
+                                RichText::new(label)
+                                    .size(13.0)
+                                    .color(theme.text_primary),
+                            )
+                            .fill(theme.surface)
+                            .stroke(theme.border_stroke())
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            if ui
+                                .add_sized([ui.available_width(), 34.0], button)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                clicked_playlist = Some(id.clone());
+                            }
+                        }
+                    }
+                    ui.add_space(10.0);
+                }
             });
-        if let Some(index) = actions.add_to_playlist {
-            if let Some(track) = self.local_tracks.get(index).cloned() {
+
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
+        if let Some(artist) = clicked_artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
+        if let Some(playlist_id) = clicked_playlist {
+            self.switch_tab(Tab::Playlists);
+            self.selected_playlist_id = Some(playlist_id);
+            self.playlist_rename_input = None;
+            return;
+        }
+        if let Some(index) = actions.remove_from_cache {
+            if let Some(track) = display_tracks.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.cache_action_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
+            if let Some(track) = display_tracks.get(index).cloned() {
                 self.playlist_add_track = Some(track);
             }
         } else if let Some(index) = actions.play {
-            self.select_track_from(TrackList::Local, index);
+            if query.is_empty() {
+                self.select_track_from(TrackList::Local, index);
+            } else {
+                self.play_track_from_vec(display_tracks, index);
+            }
         }
     }
 
@@ -1737,6 +3291,15 @@ impl MusicApp {
         );
         let submitted = response.lost_focus()
             && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if response.changed() {
+            if self.yt_input.trim().is_empty() {
+                self.yt_search_deadline = None;
+            } else {
+                let delay = Duration::from_millis(450);
+                self.yt_search_deadline = Some(Instant::now() + delay);
+                ui.ctx().request_repaint_after(delay);
+            }
+        }
         ui.add_space(8.0);
 
         let mut search_clicked = false;
@@ -1849,6 +3412,10 @@ impl MusicApp {
                 }
             });
 
+        if let Some(artist) = results_actions.artist.or(related_actions.artist) {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
         if let Some(index) = results_actions.remove_from_cache {
             if let Some(track) = self.yt_results.get(index).cloned() {
                 let status = self.remove_cached_track(&track);
@@ -1896,6 +3463,15 @@ impl MusicApp {
         );
         let submitted = response.lost_focus()
             && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if response.changed() {
+            if self.sc_input.trim().is_empty() {
+                self.sc_search_deadline = None;
+            } else {
+                let delay = Duration::from_millis(450);
+                self.sc_search_deadline = Some(Instant::now() + delay);
+                ui.ctx().request_repaint_after(delay);
+            }
+        }
         ui.add_space(8.0);
 
         let mut search_clicked = false;
@@ -1953,6 +3529,10 @@ impl MusicApp {
                 );
             });
 
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
         if let Some(index) = actions.remove_from_cache {
             if let Some(track) = self.sc_results.get(index).cloned() {
                 let status = self.remove_cached_track(&track);
@@ -2004,6 +3584,31 @@ impl MusicApp {
             return;
         }
 
+        let query = normalize_search_query(&self.queue_query);
+        let mut scored: Vec<(i32, Track)> = self
+            .queue
+            .iter()
+            .filter_map(|track| {
+                let score = if query.is_empty() {
+                    0
+                } else {
+                    rank_track(track, &query)
+                };
+                (query.is_empty() || score > 0).then(|| (score, track.clone()))
+            })
+            .collect();
+        if !query.is_empty() {
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+            });
+        }
+        let display_queue: Vec<Track> = scored.into_iter().map(|(_, track)| track).collect();
+        if display_queue.is_empty() {
+            empty_state(ui, t.nothing_found);
+            return;
+        }
+
         let current_source = self.current_track().map(|track| track.source.clone());
         let cache_dir = self.config.cache_dir();
         let mut actions = RowActions::default();
@@ -2016,22 +3621,30 @@ impl MusicApp {
                     &theme,
                     language,
                     &cache_dir,
-                    &self.queue,
+                    &display_queue,
                     current_source.as_ref(),
                     self.player.is_playing,
                 );
             });
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
         if let Some(index) = actions.remove_from_cache {
-            if let Some(track) = self.queue.get(index).cloned() {
+            if let Some(track) = display_queue.get(index).cloned() {
                 let status = self.remove_cached_track(&track);
                 self.queue_status = Some(status);
             }
         } else if let Some(index) = actions.add_to_playlist {
-            if let Some(track) = self.queue.get(index).cloned() {
+            if let Some(track) = display_queue.get(index).cloned() {
                 self.playlist_add_track = Some(track);
             }
         } else if let Some(index) = actions.play {
-            self.select_track_from(TrackList::Queue, index);
+            if query.is_empty() {
+                self.select_track_from(TrackList::Queue, index);
+            } else {
+                self.play_track_from_vec(display_queue, index);
+            }
         }
     }
 
@@ -2644,6 +4257,7 @@ impl MusicApp {
                     id: id.clone(),
                     name,
                     tracks: Vec::new(),
+                    ..Default::default()
                 });
                 self.selected_playlist_id = Some(id);
                 self.playlist_rename_input = None;
@@ -3017,6 +4631,10 @@ impl MusicApp {
                 );
             });
 
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
         if let Some(index) = actions.play {
             self.playlist_playback_id = Some(playlist.id.clone());
             self.select_track_from(TrackList::Playlist, index);
@@ -3136,6 +4754,10 @@ impl MusicApp {
                 );
             });
 
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
         if let Some(index) = actions.remove_from_cache {
             if let Some(track) = display.get(index).cloned() {
                 let status = self.remove_cached_track(&track);
@@ -3421,6 +5043,7 @@ impl MusicApp {
                 id: id.clone(),
                 name,
                 tracks: vec![track],
+                ..Default::default()
             });
             self.selected_playlist_id = Some(id);
             self.playlist_name_input.clear();
@@ -3543,6 +5166,7 @@ fn render_track_rows(
         };
 
         let mut row_play_clicked = false;
+        let mut row_artist_clicked = false;
         let mut add_clicked = false;
         let mut remove_cache_clicked = false;
         Frame::none()
@@ -3568,40 +5192,46 @@ fn render_track_rows(
                         let reserve = if cached { 270.0 } else { 190.0 };
                         let title_w = (ui.available_width() - reserve).max(80.0);
                         let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
-                        let title_response = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(title_w, text_h),
-                                Layout::top_down(Align::LEFT),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(&track.title)
-                                                .size(15.0)
-                                                .color(theme.text_primary),
-                                        )
-                                        .selectable(false)
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(&track.artist)
-                                                .size(12.5)
-                                                .color(theme.text_muted),
-                                        )
-                                        .selectable(false)
-                                        .truncate(),
-                                    );
-                                },
-                            )
-                            .response
-                            .interact(Sense::click());
-                        if title_response.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if title_response.clicked() {
-                            row_play_clicked = true;
-                        }
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(title_w, text_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let title_response = ui.add(
+                                    Label::new(
+                                        RichText::new(&track.title)
+                                            .size(15.0)
+                                            .color(theme.text_primary),
+                                    )
+                                    .selectable(false)
+                                    .truncate(),
+                                );
+                                let title_click = title_response.interact(Sense::click());
+                                if title_click.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if title_click.clicked() {
+                                    row_play_clicked = true;
+                                }
+                                let artist_response = ui.add(
+                                    Label::new(
+                                        RichText::new(&track.artist)
+                                            .size(12.5)
+                                            .color(theme.text_muted),
+                                    )
+                                    .selectable(false)
+                                    .truncate(),
+                                );
+                                let artist_click =
+                                    artist_response.interact(Sense::click());
+                                if artist_click.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if artist_click.clicked() {
+                                    row_artist_clicked = true;
+                                }
+                            },
+                        );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add(
@@ -3643,7 +5273,9 @@ fn render_track_rows(
                 );
             });
 
-        if remove_cache_clicked {
+        if row_artist_clicked {
+            actions.artist = Some(track.artist.clone());
+        } else if remove_cache_clicked {
             actions.remove_from_cache = Some(index);
         } else if add_clicked {
             actions.add_to_playlist = Some(index);
@@ -3690,6 +5322,8 @@ fn render_soundcloud_rows(
             Color32::TRANSPARENT
         };
         let mut remove_cache_clicked = false;
+        let mut play_clicked = false;
+        let mut artist_clicked = false;
 
         Frame::none()
             .fill(row_fill)
@@ -3719,7 +5353,7 @@ fn render_soundcloud_rows(
                             Layout::top_down(Align::LEFT),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
+                                let title_response = ui.add(
                                     Label::new(
                                         RichText::new(&track.title)
                                             .size(15.0)
@@ -3728,7 +5362,14 @@ fn render_soundcloud_rows(
                                     .selectable(false)
                                     .truncate(),
                                 );
-                                ui.add(
+                                let title_click = title_response.interact(Sense::click());
+                                if title_click.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if title_click.clicked() {
+                                    play_clicked = true;
+                                }
+                                let artist_response = ui.add(
                                     Label::new(
                                         RichText::new(&track.artist)
                                             .size(12.5)
@@ -3737,6 +5378,14 @@ fn render_soundcloud_rows(
                                     .selectable(false)
                                     .truncate(),
                                 );
+                                let artist_click =
+                                    artist_response.interact(Sense::click());
+                                if artist_click.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if artist_click.clicked() {
+                                    artist_clicked = true;
+                                }
                             },
                         );
 
@@ -3756,7 +5405,7 @@ fn render_soundcloud_rows(
                                 .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([68.0, 28.0], play_button).clicked() {
-                            actions.play = Some(index);
+                            play_clicked = true;
                         }
 
                         let queue_button = Button::new(
@@ -3800,7 +5449,11 @@ fn render_soundcloud_rows(
                     },
                 );
             });
-        if remove_cache_clicked {
+        if artist_clicked {
+            actions.artist = Some(track.artist.clone());
+        } else if play_clicked {
+            actions.play = Some(index);
+        } else if remove_cache_clicked {
             actions.remove_from_cache = Some(index);
         }
     }
@@ -3816,6 +5469,7 @@ struct PlaylistDetailActions {
     move_down: Option<usize>,
     remove_from_cache: Option<usize>,
     remove: Option<usize>,
+    artist: Option<String>,
 }
 
 fn paint_cover_rect(
@@ -3896,6 +5550,7 @@ fn render_playlist_detail_rows(
         let mut down_clicked = false;
         let mut cache_clicked = false;
         let mut remove_clicked = false;
+        let mut artist_clicked = false;
 
         Frame::none()
             .fill(row_fill)
@@ -3935,7 +5590,7 @@ fn render_playlist_detail_rows(
                                     .selectable(false)
                                     .truncate(),
                                 );
-                                ui.add(
+                                let artist_response = ui.add(
                                     Label::new(
                                         RichText::new(&track.artist)
                                             .size(12.5)
@@ -3944,6 +5599,14 @@ fn render_playlist_detail_rows(
                                     .selectable(false)
                                     .truncate(),
                                 );
+                                let artist_click =
+                                    artist_response.interact(Sense::click());
+                                if artist_click.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if artist_click.clicked() {
+                                    artist_clicked = true;
+                                }
                             },
                         );
 
@@ -4037,7 +5700,9 @@ fn render_playlist_detail_rows(
                 );
             });
 
-        if play_clicked {
+        if artist_clicked {
+            actions.artist = Some(track.artist.clone());
+        } else if play_clicked {
             actions.play = Some(index);
         } else if queue_clicked {
             actions.queue = Some(index);
@@ -4105,16 +5770,25 @@ impl eframe::App for MusicApp {
         self.drain_yt_events();
         self.drain_yt_cache();
         self.drain_sc_events();
+        self.drain_lyrics_events(ctx);
+        self.drain_art(ctx);
+        self.drain_artist_online(ctx);
+        self.tick_online_search_debounce(ctx);
+        self.handle_keyboard(ctx);
         let current = self.current_track().cloned();
         self.ensure_cover_loading(current.as_ref());
         self.drain_cover_events(ctx);
 
-        // Порядок важен: нижняя панель занимает всю ширину окна,
-        // затем боковая панель и центральная область делят оставшееся место.
-        self.bottom_player(ctx);
-        self.sidebar(ctx);
-        self.central(ctx);
-        self.playlist_add_dialog(ctx);
+        // Единый источник правды для режимов: Now Playing — полноэкранный
+        // оверлей без нижнего бара; иначе обычный UI + (опционально) Artist View.
+        if self.now_playing_open {
+            self.now_playing_overlay(ctx);
+        } else {
+            self.bottom_player(ctx);
+            self.sidebar(ctx);
+            self.central(ctx);
+            self.playlist_add_dialog(ctx);
+        }
         self.sync_media_state();
 
         // Пока трек играет или идёт сетевой запрос — обновляем UI каждые 100 мс.
@@ -4126,6 +5800,9 @@ impl eframe::App for MusicApp {
             || self.sc_searching
             || self.is_sc_caching
             || self.is_loading_cover
+            || !self.art_pending.is_empty()
+            || self.lyrics_loading_key.is_some()
+            || !self.artist_online_pending.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -4215,7 +5892,7 @@ fn read_track(path: &Path, language: Language) -> Track {
     }
 }
 
-/// Точная высота двух строк (название + исполнитель) с учётом шрифтов egui.
+/// Форматирует размер в мегабайтах с одним знаком после запятой.
 fn format_mb(bytes: u64, unit: &str) -> String {
     format!("{:.1} {unit}", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -4236,4 +5913,390 @@ fn stacked_text_height(ui: &egui::Ui, title_size: f32, artist_size: f32, gap: f3
             + gap
             + fonts.row_height(&FontId::proportional(artist_size))
     })
+}
+
+/// Сравнивает две песни по артисту и названию.
+fn same_song(left: &Track, right: &Track) -> bool {
+    normalize_artist_token(&left.title) == normalize_artist_token(&right.title)
+        && artist_matches(&left.artist, &right.artist)
+}
+
+/// Уникальная идентичность трека для дедупликации (имя + артист).
+fn track_identity(track: &Track) -> String {
+    normalize_artist_token(&track.artist) + ":" + &track.title
+}
+
+/// Нормализует имя артиста: нижний регистр и одиночные пробелы.
+fn normalize_artist_token(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Проверяет, соответствует ли артист запросу.
+fn artist_matches(left: &str, right: &str) -> bool {
+    let binding_left = normalize_artist_token(left);
+    let left_tokens = binding_left.split_whitespace().collect::<Vec<_>>();
+    let binding_right = normalize_artist_token(right);
+    let right_tokens = binding_right.split_whitespace().collect::<Vec<_>>();
+    left_tokens
+        .iter()
+        .any(|token| right_tokens.iter().any(|other| *other == *token))
+}
+
+/// Ключ обложки для фонового кэша текстур: трек + запрошенный размер.
+fn art_key_for(track: &Track, size: u32) -> String {
+    format!("{}|{size}", track_cover_key(track))
+}
+
+/// Инициалы имени артиста/плейлиста (до двух символов, безопасно для UTF-8).
+fn artist_initials(name: &str) -> String {
+    let mut out = String::new();
+    for word in name.split_whitespace() {
+        if let Some(ch) = word.chars().next() {
+            for upper in ch.to_uppercase() {
+                out.push(upper);
+            }
+            if out.chars().count() >= 2 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "?".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Длительность в компактном виде (`1h 05m`, `42m`).
+fn format_total_duration(total_secs: u64) -> String {
+    let total = total_secs as u32;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Есть ли онлайн-трек уже в локальной библиотеке.
+fn track_in_library(track: &Track, local_tracks: &[Track]) -> bool {
+    local_tracks.iter().any(|local| {
+        matches!(local.source, TrackSource::Local(_))
+            && (local.source == track.source || same_song(local, track))
+    })
+}
+
+/// Объединяет SoundCloud и YouTube, убирая дубли и сортируя по популярности.
+fn combined_online_tracks(data: &ArtistOnlineData) -> Vec<ArtistOnlineTrack> {
+    let mut all: Vec<ArtistOnlineTrack> = data
+        .soundcloud
+        .iter()
+        .chain(data.youtube.iter())
+        .cloned()
+        .collect();
+    all.sort_by(|left, right| {
+        right
+            .plays
+            .unwrap_or(0)
+            .cmp(&left.plays.unwrap_or(0))
+    });
+    let mut seen = HashSet::new();
+    let mut result: Vec<ArtistOnlineTrack> = Vec::new();
+    for entry in all {
+        if !seen.insert(track_identity(&entry.track)) {
+            continue;
+        }
+        if result
+            .iter()
+            .any(|existing| same_song(&existing.track, &entry.track))
+        {
+            continue;
+        }
+        result.push(entry);
+    }
+    result
+}
+
+fn normalize_search_query(query: &str) -> String {
+    query.trim().to_lowercase()
+}
+
+fn rank_name(name: &str, query: &str) -> i32 {
+    if query.is_empty() {
+        return 0;
+    }
+    let lower = name.to_lowercase();
+    if lower == query {
+        100
+    } else if lower.starts_with(query) {
+        70
+    } else if lower.contains(query) {
+        40
+    } else {
+        0
+    }
+}
+
+fn rank_track(track: &Track, query: &str) -> i32 {
+    if query.is_empty() {
+        return 0;
+    }
+    let title = track.title.to_lowercase();
+    let artist = track.artist.to_lowercase();
+    let mut score = 0;
+    if title == query {
+        score += 100;
+    } else if title.starts_with(query) {
+        score += 70;
+    } else if title.contains(query) {
+        score += 45;
+    }
+    if artist == query {
+        score += 90;
+    } else if artist.starts_with(query) {
+        score += 60;
+    } else if artist.contains(query) {
+        score += 35;
+    }
+    score
+}
+
+/// Минималистичный тонкий слайдер без «бублика» и белой обводки.
+/// Возвращает ответ и факт изменения значения.
+fn thin_scrubber(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    width: f32,
+    height: f32,
+) -> (egui::Response, bool) {
+    let width = width.max(40.0);
+    let height = height.max(12.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, height),
+        Sense::click_and_drag(),
+    );
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let span = (max - min).max(f32::EPSILON);
+    let mut changed = false;
+    if response.dragged() || response.drag_started() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            let new_value = min + t * span;
+            if (*value - new_value).abs() > f32::EPSILON {
+                *value = new_value;
+                changed = true;
+            }
+        }
+    }
+    let fraction = ((*value - min) / span).clamp(0.0, 1.0);
+    let painter = ui.painter_at(rect.expand(1.0));
+    let track_h = 3.0;
+    let track_rect =
+        egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), track_h));
+    let track_rounding = Rounding::same((theme.rounding * 0.35).clamp(1.0, 4.0));
+    painter.rect_filled(track_rect, track_rounding, theme.track());
+    let filled_w = track_rect.width() * fraction;
+    if filled_w > 0.0 {
+        let filled =
+            egui::Rect::from_min_size(track_rect.min, egui::vec2(filled_w, track_h));
+        painter.rect_filled(filled, track_rounding, theme.accent);
+    }
+    let handle_center = egui::pos2(
+        track_rect.left() + track_rect.width() * fraction,
+        rect.center().y,
+    );
+    let handle_rect = egui::Rect::from_center_size(handle_center, egui::vec2(10.0, 10.0));
+    let handle_rounding = Rounding::same((theme.rounding * 0.5).clamp(2.0, 6.0));
+    painter.rect_filled(handle_rect, handle_rounding, theme.text_primary);
+    let mut response = response;
+    if changed {
+        response.mark_changed();
+    }
+    (response, changed)
+}
+
+/// Вкладка-фильтр (категория поиска / источник на странице артиста).
+fn filter_chip(ui: &mut egui::Ui, theme: &Theme, label: &str, active: bool) -> bool {
+    let text_color = if active {
+        theme.accent
+    } else {
+        theme.text_muted
+    };
+    let button = Button::new(RichText::new(label).size(12.5).strong().color(text_color))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(theme.radius_sm()));
+    let response = ui.add(button).on_hover_cursor(CursorIcon::PointingHand);
+    if active {
+        ui.painter().hline(
+            response.rect.x_range(),
+            response.rect.bottom() - 1.0,
+            Stroke::new(1.0_f32, theme.accent),
+        );
+    }
+    response.clicked()
+}
+
+/// Строки популярных онлайн-треков на странице артиста.
+#[allow(clippy::too_many_arguments)]
+fn render_online_artist_rows(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    tracks: &[ArtistOnlineTrack],
+    covers: &[Option<TextureHandle>],
+    in_library: &[bool],
+    current_source: Option<&TrackSource>,
+    is_playing: bool,
+) -> RowActions {
+    let t = i18n::tr(language);
+    let mut actions = RowActions::default();
+
+    for (index, entry) in tracks.iter().enumerate() {
+        let track = &entry.track;
+        let selected = current_source.is_some_and(|source| source == &track.source);
+        let row_fill = if selected {
+            theme.active()
+        } else {
+            Color32::TRANSPARENT
+        };
+        let mut play_clicked = false;
+        let mut artist_clicked = false;
+        let mut add_clicked = false;
+
+        Frame::none()
+            .fill(row_fill)
+            .rounding(Rounding::same(theme.radius_md()))
+            .inner_margin(Margin::symmetric(14.0, 6.0))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 40.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let cover_size = egui::vec2(40.0, 40.0);
+                        let (cover_rect, _) =
+                            ui.allocate_exact_size(cover_size, Sense::hover());
+                        paint_cover_rect(
+                            ui,
+                            cover_rect,
+                            covers.get(index).and_then(|cover| cover.as_ref()),
+                            theme,
+                            &artist_initials(&track.artist),
+                            16.0,
+                        );
+                        ui.add_space(8.0);
+
+                        let in_lib = in_library.get(index).copied().unwrap_or(false);
+                        let reserve = if in_lib { 340.0 } else { 260.0 };
+                        let title_w = (ui.available_width() - reserve).max(80.0);
+                        let text_h = stacked_text_height(ui, 14.5, 12.0, 2.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(title_w, text_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let title_response = ui.add(
+                                    Label::new(
+                                        RichText::new(&track.title)
+                                            .size(14.5)
+                                            .color(theme.text_primary),
+                                    )
+                                    .selectable(false)
+                                    .truncate(),
+                                );
+                                let title_click = title_response.interact(Sense::click());
+                                if title_click.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if title_click.clicked() {
+                                    play_clicked = true;
+                                }
+                                let artist_response = ui.add(
+                                    Label::new(
+                                        RichText::new(&track.artist)
+                                            .size(12.0)
+                                            .color(theme.text_muted),
+                                    )
+                                    .selectable(false)
+                                    .truncate(),
+                                );
+                                let artist_click =
+                                    artist_response.interact(Sense::click());
+                                if artist_click.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if artist_click.clicked() {
+                                    artist_clicked = true;
+                                }
+                            },
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let play_glyph = if selected && is_playing {
+                                "⏸"
+                            } else {
+                                "▶"
+                            };
+                            let play_button = Button::new(
+                                RichText::new(play_glyph)
+                                    .size(12.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme.accent)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            if ui.add_sized([32.0, 28.0], play_button).clicked() {
+                                play_clicked = true;
+                            }
+                            let add_button = Button::new(
+                                RichText::new(t.add_to_playlist_button)
+                                    .size(12.0)
+                                    .color(theme.text_muted),
+                            )
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            if ui.add_sized([98.0, 28.0], add_button).clicked() {
+                                add_clicked = true;
+                            }
+                            if in_lib {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(t.in_library)
+                                            .size(11.5)
+                                            .color(theme.accent),
+                                    )
+                                    .selectable(false),
+                                );
+                            }
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format_time(track.duration_secs))
+                                        .size(12.5)
+                                        .color(theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    },
+                );
+            });
+
+        if artist_clicked {
+            actions.artist = Some(track.artist.clone());
+        } else if add_clicked {
+            actions.add_to_playlist = Some(index);
+        } else if play_clicked {
+            actions.play = Some(index);
+        }
+    }
+
+    actions
 }

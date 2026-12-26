@@ -266,3 +266,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Подбирает размер превью SoundCloud вместо оригинальной обложки:
+/// для небольших превью — компактный `t300x300`, для крупных — `t500x500`.
+/// Для не-sndcdn URL возвращает исходный адрес без изменений.
+pub fn cover_url_for_size(url: &str, full: bool) -> String {
+    let url = url.trim();
+    if url.is_empty() || !url.contains("sndcdn.com") {
+        return url.to_owned();
+    }
+    let (base, suffix) = match url.split_once('?') {
+        Some((base, query)) => (base, format!("?{query}")),
+        None => (url, String::new()),
+    };
+    let Some(slash) = base.rfind('/') else {
+        return url.to_owned();
+    };
+    let file = &base[slash + 1..];
+    let Some(dot) = file.rfind('.') else {
+        return url.to_owned();
+    };
+    let stem = &file[..dot];
+    let Some(dash) = stem.rfind('-') else {
+        return url.to_owned();
+    };
+    let token = &stem[dash + 1..];
+    let known = matches!(
+        token,
+        "original" | "large" | "small" | "tiny" | "mini" | "badge" | "crop"
+    ) || (token.starts_with('t') && token.contains('x'));
+    if !known {
+        return url.to_owned();
+    }
+    let replacement = if full { "t500x500" } else { "t300x300" };
+    format!(
+        "{}{}-{}{}{}",
+        &base[..slash + 1],
+        &stem[..dash],
+        replacement,
+        &file[dot..],
+        suffix
+    )
+}

@@ -158,6 +158,48 @@ pub struct Strings {
     pub now_playing_none: &'static str,
     pub select_track_hint: &'static str,
     pub unknown_artist: &'static str,
+    /// Показывает количество популярных треков артиста.
+    pub popular: &'static str,
+    /// Показывает количество треков в библиотеке.
+    pub in_library: &'static str,
+    /// Индикатор загрузки онлайн-треков.
+    pub loading_online_tracks: &'static str,
+    /// Текст при ошибке загрузки онлайн-треков с кнопкой Retry.
+    pub retry: &'static str,
+    /// Текст когда онлайн-треков нет.
+    pub no_online_tracks: &'static str,
+    /// Ошибка загрузки онлайн-треков артиста.
+    pub online_load_failed: &'static str,
+    /// Заголовок экрана Now Playing.
+    pub now_playing: &'static str,
+    /// Тумблер и заголовок колонки текста песни.
+    pub lyrics: &'static str,
+    /// Индикатор загрузки текста песни.
+    pub lyrics_loading: &'static str,
+    /// Текст не найден.
+    pub no_lyrics_found: &'static str,
+    /// Кнопка копирования.
+    pub copy: &'static str,
+    /// Текст скопирован.
+    pub lyrics_copied: &'static str,
+    /// Без звука.
+    pub mute: &'static str,
+    /// Громкость.
+    pub volume: &'static str,
+    /// Категория поиска «Все».
+    pub all: &'static str,
+    /// Категория поиска «Треки».
+    pub tracks: &'static str,
+    /// Категория поиска «Исполнители».
+    pub artists: &'static str,
+    /// Категория поиска «Плейлисты».
+    pub playlists: &'static str,
+    /// Фильтр источника «Библиотека».
+    pub library: &'static str,
+    /// Заголовок страницы артиста.
+    pub artist: &'static str,
+    /// Ничего не найдено.
+    pub nothing_found: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -296,6 +338,27 @@ static EN: Strings = Strings {
     now_playing_none: "Nothing playing",
     select_track_hint: "Select a track from the list",
     unknown_artist: "Unknown artist",
+    popular: "Popular",
+    in_library: "In library",
+    loading_online_tracks: "Loading online tracks…",
+    retry: "Retry",
+    no_online_tracks: "No online tracks",
+    online_load_failed: "Failed to load online tracks",
+    now_playing: "Now Playing",
+    lyrics: "Lyrics",
+    lyrics_loading: "Loading lyrics…",
+    no_lyrics_found: "No lyrics found",
+    copy: "Copy",
+    lyrics_copied: "Lyrics copied",
+    mute: "Mute",
+    volume: "Volume",
+    all: "All",
+    tracks: "Tracks",
+    artists: "Artists",
+    playlists: "Playlists",
+    library: "Library",
+    artist: "Artist",
+    nothing_found: "Nothing found",
 };
 
 static RU: Strings = Strings {
@@ -430,6 +493,27 @@ static RU: Strings = Strings {
     now_playing_none: "Ничего не играет",
     select_track_hint: "Выберите трек из списка",
     unknown_artist: "Неизвестный исполнитель",
+    popular: "Популярное",
+    in_library: "В библиотеке",
+    loading_online_tracks: "Загрузка онлайн-треков…",
+    retry: "Попробовать снова",
+    no_online_tracks: "Онлайн-треков нет",
+    online_load_failed: "Не удалось загрузить онлайн-треки",
+    now_playing: "Сейчас играет",
+    lyrics: "Текст",
+    lyrics_loading: "Загружаю текст…",
+    no_lyrics_found: "Текст песни не найден",
+    copy: "Копировать",
+    lyrics_copied: "Текст скопирован",
+    mute: "Без звука",
+    volume: "Громкость",
+    all: "Все",
+    tracks: "Треки",
+    artists: "Исполнители",
+    playlists: "Плейлисты",
+    library: "Библиотека",
+    artist: "Исполнитель",
+    nothing_found: "Ничего не найдено",
 };
 
 #[cfg(test)]
@@ -485,5 +569,28 @@ mod tests {
         assert_eq!(tr(Language::Ru).added, "Добавлено");
         assert_eq!(tr(Language::En).media_keys, "Media keys (MPRIS)");
         assert_eq!(tr(Language::Ru).media_keys, "Медиа-кнопки (MPRIS)");
+        assert_eq!(tr(Language::En).now_playing, "Now Playing");
+        assert_eq!(tr(Language::Ru).now_playing, "Сейчас играет");
+        assert_eq!(tr(Language::En).lyrics, "Lyrics");
+        assert_eq!(tr(Language::Ru).lyrics, "Текст");
+        assert_eq!(tr(Language::En).all, "All");
+        assert_eq!(tr(Language::Ru).all, "Все");
+        assert_eq!(tr(Language::En).tracks, "Tracks");
+        assert_eq!(tr(Language::Ru).tracks, "Треки");
+        assert_eq!(tr(Language::En).artists, "Artists");
+        assert_eq!(tr(Language::Ru).artists, "Исполнители");
+        for lang in [Language::En, Language::Ru] {
+            let t = tr(lang);
+            assert!(!t.lyrics_loading.is_empty());
+            assert!(!t.no_lyrics_found.is_empty());
+            assert!(!t.copy.is_empty());
+            assert!(!t.lyrics_copied.is_empty());
+            assert!(!t.mute.is_empty());
+            assert!(!t.volume.is_empty());
+            assert!(!t.library.is_empty());
+            assert!(!t.artist.is_empty());
+            assert!(!t.nothing_found.is_empty());
+            assert!(!t.online_load_failed.is_empty());
+        }
     }
 }
