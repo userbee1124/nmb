@@ -390,12 +390,12 @@ impl Theme {
     }
 
     pub fn hover(&self) -> Color32 {
-        let amount = if self.is_light() { 0.08 } else { 0.12 };
+        let amount = if self.is_light() { 0.06 } else { 0.09 };
         mix(self.surface, self.text_primary, amount)
     }
 
     pub fn active(&self) -> Color32 {
-        let amount = if self.is_light() { 0.16 } else { 0.22 };
+        let amount = if self.is_light() { 0.11 } else { 0.16 };
         mix(self.bg_secondary, self.accent, amount)
     }
 
@@ -499,14 +499,14 @@ pub fn apply_theme(ctx: &egui::Context, theme: &Theme) {
         egui::Stroke::new(1.0_f32, theme.text_primary);
     visuals.widgets.inactive.rounding = egui::Rounding::same(theme.radius_sm());
 
-    visuals.widgets.hovered.bg_fill = theme.accent_hover;
+    visuals.widgets.hovered.bg_fill = theme.hover();
     visuals.widgets.hovered.weak_bg_fill = theme.hover();
     visuals.widgets.hovered.bg_stroke = border;
     visuals.widgets.hovered.fg_stroke =
         egui::Stroke::new(1.0_f32, theme.text_primary);
     visuals.widgets.hovered.rounding = egui::Rounding::same(theme.radius_sm());
 
-    visuals.widgets.active.bg_fill = theme.accent;
+    visuals.widgets.active.bg_fill = theme.active();
     visuals.widgets.active.weak_bg_fill = theme.active();
     visuals.widgets.active.bg_stroke = border;
     visuals.widgets.active.fg_stroke =

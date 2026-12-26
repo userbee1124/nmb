@@ -2646,7 +2646,7 @@ impl MusicApp {
             .frame(
                 Frame::none()
                     .fill(theme.bg_secondary)
-                    .inner_margin(Margin::symmetric(10.0, 8.0)),
+                    .inner_margin(Margin::symmetric(12.0, 10.0)),
             )
             .show(ctx, |ui| {
                 if theme.border_width > 0.0 {
@@ -2665,7 +2665,7 @@ impl MusicApp {
                 let mut selected_tab: Option<RightPanelTab> = None;
                 let mut close_clicked = false;
                 let mut expand_clicked = false;
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 ui.horizontal(|ui| {
                     for (tab, label) in [
                         (RightPanelTab::NowPlaying, t.now_playing),
@@ -2744,7 +2744,7 @@ impl MusicApp {
                         theme.border_stroke(),
                     );
                 }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 match self.right_panel_tab {
                     RightPanelTab::NowPlaying => {
                         self.right_panel_now_playing_ui(ui, &theme, language, t);
@@ -2802,7 +2802,7 @@ impl MusicApp {
             .id_salt("right_panel_now_playing_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                ui.spacing_mut().item_spacing = egui::vec2(7.0, 5.0);
                 let side = ui.available_width().clamp(120.0, 280.0);
                 let (cover_rect, _) =
                     ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
@@ -2815,7 +2815,7 @@ impl MusicApp {
                     (side * 0.18).clamp(20.0, 46.0),
                     Rounding::same(theme.radius_md()),
                 );
-                ui.add_space(2.0);
+                ui.add_space(4.0);
 
                 let title_response = marquee_text(
                     ui,
@@ -2903,7 +2903,11 @@ impl MusicApp {
                                     .size(17.0)
                                     .color(Color32::WHITE),
                             )
-                            .fill(lerp_color(theme.accent, theme.accent_hover, play_hover))
+                            .fill(lerp_color(
+                                theme.accent,
+                                theme.accent_hover,
+                                play_hover * 0.6,
+                            ))
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(theme.radius_sm())),
                         )
@@ -2928,9 +2932,9 @@ impl MusicApp {
                     }
                 });
 
-                let action_gap = 2.0_f32;
+                let action_gap = 4.0_f32;
                 let action_w = ((ui.available_width() - action_gap) * 0.5).max(56.0);
-                let action_h = 28.0_f32;
+                let action_h = 30.0_f32;
                 let like_label = if liked {
                     format!("♥ {}", t.like)
                 } else {
@@ -2957,7 +2961,11 @@ impl MusicApp {
                                 theme.text_primary
                             }),
                         )
-                        .fill(lerp_color(theme.surface, theme.hover(), like_hover))
+                        .fill(lerp_color(
+                            theme.surface,
+                            theme.hover(),
+                            like_hover * 0.8,
+                        ))
                         .stroke(theme.border_stroke())
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([action_w, action_h], like_btn).clicked() {
@@ -2968,7 +2976,11 @@ impl MusicApp {
                                 .size(12.0)
                                 .color(theme.text_primary),
                         )
-                        .fill(lerp_color(theme.surface, theme.hover(), save_hover))
+                        .fill(lerp_color(
+                            theme.surface,
+                            theme.hover(),
+                            save_hover * 0.8,
+                        ))
                         .stroke(theme.border_stroke())
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([action_w, action_h], save_btn).clicked() {
@@ -2992,7 +3004,11 @@ impl MusicApp {
                                 .size(12.0)
                                 .color(theme.text_primary),
                         )
-                        .fill(lerp_color(theme.surface, theme.hover(), copy_hover))
+                        .fill(lerp_color(
+                            theme.surface,
+                            theme.hover(),
+                            copy_hover * 0.8,
+                        ))
                         .stroke(theme.border_stroke())
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([action_w, action_h], copy_btn).clicked() {
@@ -3003,7 +3019,11 @@ impl MusicApp {
                                 .size(12.0)
                                 .color(theme.text_primary),
                         )
-                        .fill(lerp_color(theme.surface, theme.hover(), open_hover))
+                        .fill(lerp_color(
+                            theme.surface,
+                            theme.hover(),
+                            open_hover * 0.8,
+                        ))
                         .stroke(theme.border_stroke())
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([action_w, action_h], open_btn).clicked() {
@@ -3115,14 +3135,14 @@ impl MusicApp {
             .id_salt("right_panel_queue_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(2.0, 1.0);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
                 for (index, track) in self.queue.iter().enumerate() {
                     let selected =
                         current_source.as_ref().is_some_and(|source| source == &track.source);
                     let row_id = ui.id().with(("drawer_queue_row", index));
                     let row_rect = egui::Rect::from_min_size(
                         ui.cursor().min,
-                        egui::vec2(ui.available_width(), 36.0),
+                        egui::vec2(ui.available_width(), 38.0),
                     );
                     let hovered = ui
                         .ctx()
@@ -3145,13 +3165,13 @@ impl MusicApp {
                         Frame::none()
                             .fill(fill)
                             .rounding(Rounding::same(theme.radius_sm()))
-                            .inner_margin(Margin::symmetric(7.0, 3.0))
+                            .inner_margin(Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(ui.available_width(), 30.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         if selected {
                                             ui.painter().rect_filled(
                                                 egui::Rect::from_center_size(
@@ -3341,7 +3361,7 @@ impl MusicApp {
         };
 
         egui::TopBottomPanel::bottom("bottom_player")
-            .exact_height(72.0)
+            .exact_height(76.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::none().fill(theme.bottom_bar()))
@@ -3356,7 +3376,7 @@ impl MusicApp {
                 }
 
                 Frame::none()
-                    .inner_margin(Margin::symmetric(12.0, 0.0))
+                    .inner_margin(Margin::symmetric(16.0, 4.0))
                     .show(ui, |ui| {
                         ui.columns(3, |cols| {
                             // --- 1. Обложка и информация о треке ---
@@ -3366,7 +3386,7 @@ impl MusicApp {
                                 egui::vec2(info_col_w, col_h),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.spacing_mut().item_spacing.x = 8.0;
                                     let cover_size = egui::vec2(44.0, 44.0);
                                     let (cover_rect, cover_response) =
                                         ui.allocate_exact_size(cover_size, Sense::click());
@@ -3444,12 +3464,12 @@ impl MusicApp {
                                 egui::vec2(controls_col_w, controls_col_h),
                                 Layout::top_down(Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-                                    ui.add_space(2.0);
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                                    ui.add_space(4.0);
 
-                                    // 26*4 + 32 + 4*4 = 152
+                                    // 26*4 + 32 + 4*6 = 160
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(152.0, 30.0),
+                                        egui::vec2(160.0, 32.0),
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
                                             let prev_hover = hover_anim_for_next(
@@ -3496,7 +3516,7 @@ impl MusicApp {
                                                     .fill(lerp_color(
                                                         theme.accent,
                                                         theme.accent_hover,
-                                                        play_hover,
+                                                        play_hover * 0.6,
                                                     ))
                                                     .stroke(Stroke::NONE)
                                                     .rounding(Rounding::same(theme.radius_sm())),
@@ -3539,12 +3559,16 @@ impl MusicApp {
                                                 egui::vec2(26.0, 26.0),
                                             );
                                             let shuffle_fill = if shuffle_on {
-                                                theme.accent
+                                                lerp_color(
+                                                    theme.active(),
+                                                    theme.hover(),
+                                                    shuffle_hover * 0.5,
+                                                )
                                             } else {
                                                 lerp_color(
                                                     Color32::TRANSPARENT,
                                                     theme.hover(),
-                                                    shuffle_hover,
+                                                    shuffle_hover * 0.8,
                                                 )
                                             };
                                             let shuffle = ui
@@ -3553,7 +3577,7 @@ impl MusicApp {
                                                     Button::new(
                                                         RichText::new("⇄").size(13.0).color(
                                                             if shuffle_on {
-                                                                Color32::WHITE
+                                                                theme.text_primary
                                                             } else {
                                                                 theme.text_muted
                                                             },
@@ -3576,12 +3600,16 @@ impl MusicApp {
                                                 egui::vec2(26.0, 26.0),
                                             );
                                             let repeat_fill = if repeat_on {
-                                                theme.accent
+                                                lerp_color(
+                                                    theme.active(),
+                                                    theme.hover(),
+                                                    repeat_hover * 0.5,
+                                                )
                                             } else {
                                                 lerp_color(
                                                     Color32::TRANSPARENT,
                                                     theme.hover(),
-                                                    repeat_hover,
+                                                    repeat_hover * 0.8,
                                                 )
                                             };
                                             let repeat = ui
@@ -3590,7 +3618,7 @@ impl MusicApp {
                                                     Button::new(
                                                         RichText::new("↻").size(14.0).color(
                                                             if repeat_on {
-                                                                Color32::WHITE
+                                                                theme.text_primary
                                                             } else {
                                                                 theme.text_muted
                                                             },
@@ -3608,18 +3636,18 @@ impl MusicApp {
                                         },
                                     );
 
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
 
                                     let row_w = ui.available_width();
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(row_w, 24.0),
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             let time_w = 34.0;
                                             let slider_w = (ui.available_width()
                                                 - time_w * 2.0
-                                                - 8.0)
+                                                - 12.0)
                                                 .max(60.0);
 
                                             let duration = duration_secs.max(1) as f32;
@@ -3677,30 +3705,30 @@ impl MusicApp {
                                 egui::vec2(volume_col_w, volume_col_h),
                                 Layout::right_to_left(Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().item_spacing.x = 8.0;
                                     let drawer_active = self.right_panel_open;
                                     let drawer_button = Button::new(
                                         RichText::new("☰").size(14.0).color(if drawer_active {
-                                            Color32::WHITE
+                                            theme.accent
                                         } else {
                                             theme.text_primary
                                         }),
                                     )
                                     .fill(if drawer_active {
-                                        theme.accent
+                                        theme.active()
                                     } else {
                                         theme.surface
                                     })
                                     .stroke(theme.border_stroke())
                                     .rounding(Rounding::same(theme.radius_sm()));
                                     if ui
-                                        .add_sized([28.0, 26.0], drawer_button)
+                                        .add_sized([28.0, 28.0], drawer_button)
                                         .on_hover_text(t.tab_queue)
                                         .clicked()
                                     {
                                         self.toggle_right_panel(RightPanelTab::Queue);
                                     }
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
 
                                     let mut volume = self.player.volume;
                                     let (volume_response, volume_changed) = thin_scrubber(
@@ -3709,8 +3737,8 @@ impl MusicApp {
                                         &mut volume,
                                         0.0,
                                         1.0,
-                                        88.0,
-                                        18.0,
+                                        84.0,
+                                        20.0,
                                     );
                                     if volume_changed {
                                         self.set_volume(volume);
@@ -3731,7 +3759,7 @@ impl MusicApp {
                                         .add(
                                             Label::new(
                                                 RichText::new(icon)
-                                                    .size(14.0)
+                                                    .size(15.0)
                                                     .color(theme.text_muted),
                                             )
                                             .selectable(false),
@@ -3841,7 +3869,11 @@ impl MusicApp {
                             .size(12.5)
                             .color(Color32::WHITE),
                     )
-                    .fill(lerp_color(theme.accent, theme.accent_hover, hover_t))
+                    .fill(lerp_color(
+                        theme.accent,
+                        theme.accent_hover,
+                        hover_t * 0.6,
+                    ))
                     .stroke(Stroke::NONE)
                     .rounding(Rounding::same(theme.radius_sm()));
                     let response = ui.add_sized([ui.available_width(), 32.0], button);
@@ -4013,7 +4045,7 @@ impl MusicApp {
                     .inner_margin(Margin::same(24.0)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
                 let mut close_requested = false;
                 let mut back_requested = false;
@@ -4136,7 +4168,7 @@ impl MusicApp {
         track: &Track,
         cover: Option<&TextureHandle>,
     ) {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
         // Квадратная обложка строго по центру, без широкой рамки на всю ширину.
         let available = ui.available_width().max(120.0);
@@ -4466,7 +4498,7 @@ impl MusicApp {
             .id_salt("artist_page_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 ui.horizontal(|ui| {
                     let back = Button::new(
                         RichText::new(t.back)
@@ -4885,7 +4917,7 @@ impl MusicApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 if show_tracks {
                     ui.add(
                         Label::new(
@@ -5164,7 +5196,7 @@ impl MusicApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 if !yt_results.is_empty() {
                     results_actions = render_track_list_rows(
                         ui,
@@ -5338,7 +5370,7 @@ impl MusicApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 actions = render_soundcloud_rows(
                     ui,
                     &theme,
@@ -6542,7 +6574,7 @@ impl MusicApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 if showing_recommendations {
                     ui.add(
                         Label::new(
@@ -6788,7 +6820,7 @@ impl MusicApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 actions = render_track_rows(
                     ui,
                     &theme,
@@ -7702,9 +7734,9 @@ impl MusicApp {
             return;
         }
 
-        let card_w = 172.0_f32;
-        let card_h = 224.0_f32;
-        let gap = 14.0_f32;
+        let card_w = 176.0_f32;
+        let card_h = 228.0_f32;
+        let gap = 16.0_f32;
         let columns = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
         let row_height = card_h + gap;
         let total_rows = self.playlists.len().div_ceil(columns);
@@ -7741,15 +7773,15 @@ impl MusicApp {
                                 .fill(if hovered { theme.hover() } else { theme.surface })
                                 .stroke(card_stroke)
                                 .rounding(Rounding::same(theme.radius_md()))
-                                .inner_margin(Margin::same(8.0))
+                                .inner_margin(Margin::same(10.0))
                                 .show(ui, |ui| {
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(card_w - 16.0, card_h - 16.0),
+                                        egui::vec2(card_w - 20.0, card_h - 20.0),
                                         Layout::top_down(Align::LEFT),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+                                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 5.0);
                                             let (cover_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(card_w - 16.0, card_w - 16.0),
+                                                egui::vec2(card_w - 20.0, card_w - 20.0),
                                                 Sense::hover(),
                                             );
                                             paint_cover_rect(
@@ -7760,7 +7792,7 @@ impl MusicApp {
                                                 "♪",
                                                 34.0,
                                             );
-                                            ui.add_space(4.0);
+                                            ui.add_space(5.0);
                                             ui.add(
                                                 Label::new(
                                                     RichText::new(&playlist.name)
@@ -7909,9 +7941,10 @@ impl MusicApp {
                     )
                     .selectable(false),
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let play_all_button = Button::new(
                         RichText::new(t.play_all)
                             .size(13.0)
@@ -8051,7 +8084,7 @@ impl MusicApp {
         };
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, 40.0, track_count, |ui, row_range| {
+            .show_rows(ui, 44.0, track_count, |ui, row_range| {
                 actions = render_playlist_detail_rows(
                     ui,
                     &theme,
@@ -8201,7 +8234,7 @@ impl MusicApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 actions = render_track_rows(
                     ui,
                     &theme,
@@ -8623,7 +8656,7 @@ fn render_track_rows(
         let selected = current_source.is_some_and(|source| source == &track.source);
         let cached = cache::is_track_cached(cache_dir, track);
         let row_id = ui.id().with(("simple_row", index, track.title.as_str()));
-        let row_height = 40.0_f32;
+        let row_height = 44.0_f32;
         let row_rect = egui::Rect::from_min_size(
             ui.cursor().min,
             egui::vec2(ui.available_width(), row_height),
@@ -8659,13 +8692,13 @@ fn render_track_rows(
             Frame::none()
                 .fill(row_fill)
                 .rounding(Rounding::same(theme.radius_md()))
-                .inner_margin(Margin::symmetric(8.0, 3.0))
+                .inner_margin(Margin::symmetric(10.0, 5.0))
                 .show(ui, |ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), 34.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            let spacing = 4.0_f32;
+                            let spacing = 5.0_f32;
                             ui.spacing_mut().item_spacing.x = spacing;
                             let row_width = ui.available_width();
                             let number_col_w = 20.0_f32;
@@ -8963,7 +8996,7 @@ fn draw_track_row(
     let t = i18n::tr(language);
     let mut actions = RowActions::default();
     let row_id = ui.id().with(("track_row", index, track.title.as_str()));
-    let row_height = 40.0_f32;
+    let row_height = 44.0_f32;
     let row_rect = egui::Rect::from_min_size(
         ui.cursor().min,
         egui::vec2(ui.available_width(), row_height),
@@ -9001,13 +9034,13 @@ fn draw_track_row(
         Frame::none()
             .fill(row_fill)
             .rounding(Rounding::same(theme.radius_md()))
-            .inner_margin(Margin::symmetric(8.0, 3.0))
+            .inner_margin(Margin::symmetric(10.0, 5.0))
             .show(ui, |ui| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), 34.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let spacing = 4.0_f32;
+                        let spacing = 5.0_f32;
                         ui.spacing_mut().item_spacing.x = spacing;
                         let row_width = ui.available_width();
                         let number_col_w = 20.0_f32;
