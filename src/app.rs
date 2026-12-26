@@ -77,6 +77,26 @@ struct RowActions {
     add_to_playlist: Option<usize>,
     remove_from_cache: Option<usize>,
     artist: Option<String>,
+    move_up: Option<usize>,
+    move_down: Option<usize>,
+    remove: Option<usize>,
+    reorder: Option<(usize, usize)>,
+}
+
+/// Флаги отрисовки единой строки трека.
+#[derive(Clone, Copy, Default)]
+struct TrackRowFlags {
+    show_cover: bool,
+    allow_drag: bool,
+    show_cache_action: bool,
+    show_reorder_buttons: bool,
+}
+
+#[derive(Clone, Copy)]
+enum HomeListKind {
+    SoundCloudRecs,
+    YouTubeRecs,
+    Search,
 }
 
 /// Данные онлайн-треков артиста из SoundCloud и YouTube.
@@ -309,6 +329,12 @@ pub struct MusicApp {
     home_recs_request_id: u64,
     home_recs_tx: Sender<(u64, Result<Vec<Track>, String>)>,
     home_recs_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+    home_yt_recommendations: Vec<Track>,
+    home_yt_recs_loading: bool,
+    home_yt_recs_error: Option<String>,
+    home_yt_recs_request_id: u64,
+    home_yt_recs_tx: Sender<(u64, Result<Vec<Track>, String>)>,
+    home_yt_recs_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
 
     // --- Онлайн-данные артиста ---
     artist_online_cache: HashMap<String, ArtistOnlineData>,
@@ -391,6 +417,7 @@ impl MusicApp {
         let (sc_cache_tx, sc_cache_rx) = mpsc::channel();
         let (home_search_tx, home_search_rx) = mpsc::channel();
         let (home_recs_tx, home_recs_rx) = mpsc::channel();
+        let (home_yt_recs_tx, home_yt_recs_rx) = mpsc::channel();
         let (local_scan_tx, local_scan_rx) = mpsc::channel();
         let (cover_tx, cover_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
@@ -535,6 +562,12 @@ impl MusicApp {
             home_recs_request_id: 0,
             home_recs_tx,
             home_recs_rx,
+            home_yt_recommendations: Vec::new(),
+            home_yt_recs_loading: false,
+            home_yt_recs_error: None,
+            home_yt_recs_request_id: 0,
+            home_yt_recs_tx,
+            home_yt_recs_rx,
             yt_input: String::new(),
             yt_results: Vec::new(),
             yt_related: Vec::new(),
@@ -3912,25 +3945,35 @@ impl MusicApp {
         }
 
         let current_source = self.current_track().map(|track| track.source.clone());
+        let is_playing = self.player.is_playing;
         let cache_dir = self.config.cache_dir();
         let mut results_actions = RowActions::default();
         let mut related_actions = RowActions::default();
+        let yt_results = &self.yt_results;
+        let yt_related = &self.yt_related;
+        let mut cover_loader = PlaylistCoverLoader {
+            cache_dir: &cache_dir,
+            art_cache: &self.art_cache,
+            art_pending: &mut self.art_pending,
+            art_req_tx: &self.art_req_tx,
+            art_requests_this_frame: &mut self.art_requests_this_frame,
+        };
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                if !self.yt_results.is_empty() {
-                    results_actions = render_track_rows(
+                if !yt_results.is_empty() {
+                    results_actions = render_track_list_rows(
                         ui,
                         &theme,
                         language,
-                        &cache_dir,
-                        &self.yt_results,
+                        &mut cover_loader,
+                        yt_results,
                         current_source.as_ref(),
-                        self.player.is_playing,
+                        is_playing,
                     );
                 }
-                if !self.yt_related.is_empty() {
+                if !yt_related.is_empty() {
                     ui.add_space(12.0);
                     ui.add(
                         Label::new(
@@ -3942,14 +3985,14 @@ impl MusicApp {
                         .selectable(false),
                     );
                     ui.add_space(6.0);
-                    related_actions = render_track_rows(
+                    related_actions = render_track_list_rows(
                         ui,
                         &theme,
                         language,
-                        &cache_dir,
-                        &self.yt_related,
+                        &mut cover_loader,
+                        yt_related,
                         current_source.as_ref(),
-                        self.player.is_playing,
+                        is_playing,
                     );
                 }
             });
@@ -3975,6 +4018,20 @@ impl MusicApp {
         } else if let Some(index) = related_actions.add_to_playlist {
             if let Some(track) = self.yt_related.get(index).cloned() {
                 self.playlist_add_track = Some(track);
+            }
+        } else if let Some(index) = results_actions.queue {
+            if let Some(track) = self.yt_results.get(index).cloned() {
+                if !self.queue.iter().any(|item| item.source == track.source) {
+                    self.queue.push(track);
+                }
+                self.yt_status = Some(t.status_added_to_queue.to_owned());
+            }
+        } else if let Some(index) = related_actions.queue {
+            if let Some(track) = self.yt_related.get(index).cloned() {
+                if !self.queue.iter().any(|item| item.source == track.source) {
+                    self.queue.push(track);
+                }
+                self.yt_status = Some(t.status_added_to_queue.to_owned());
             }
         } else if let Some(index) = results_actions.play {
             self.select_track_from(TrackList::Youtube, index);
@@ -4054,8 +4111,17 @@ impl MusicApp {
         }
 
         let current_source = self.current_track().map(|track| track.source.clone());
+        let is_playing = self.player.is_playing;
         let cache_dir = self.config.cache_dir();
         let mut actions = RowActions::default();
+        let sc_results = &self.sc_results;
+        let mut cover_loader = PlaylistCoverLoader {
+            cache_dir: &cache_dir,
+            art_cache: &self.art_cache,
+            art_pending: &mut self.art_pending,
+            art_req_tx: &self.art_req_tx,
+            art_requests_this_frame: &mut self.art_requests_this_frame,
+        };
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -4064,10 +4130,10 @@ impl MusicApp {
                     ui,
                     &theme,
                     language,
-                    &cache_dir,
-                    &self.sc_results,
+                    &mut cover_loader,
+                    sc_results,
                     current_source.as_ref(),
-                    self.player.is_playing,
+                    is_playing,
                 );
             });
 
@@ -4149,6 +4215,134 @@ impl MusicApp {
             keys.insert(soundcloud::track_dedup_key(track));
         }
         keys
+    }
+
+    fn home_youtube_video_seed(&self) -> Option<String> {
+        let yt_id = |track: &Track| -> Option<String> {
+            match &track.source {
+                TrackSource::YouTube(id) if !id.trim().is_empty() => Some(id.clone()),
+                _ => None,
+            }
+        };
+        if let Some(track) = self.current_track() {
+            if let Some(id) = yt_id(track) {
+                return Some(id);
+            }
+        }
+        for track in self.history.iter().rev() {
+            if let Some(id) = yt_id(track) {
+                return Some(id);
+            }
+        }
+        for track in self.queue.iter().rev() {
+            if let Some(id) = yt_id(track) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn home_youtube_artist_seeds(&self) -> Vec<String> {
+        let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+        {
+            let mut add = |artist: &str| {
+                let trimmed = artist.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let key = normalize_artist_token(trimmed);
+                let entry = counts
+                    .entry(key)
+                    .or_insert_with(|| (0, trimmed.to_owned()));
+                entry.0 += 1;
+            };
+            for track in self.history.iter().rev().take(50) {
+                add(&track.artist);
+            }
+            for track in &self.queue {
+                add(&track.artist);
+            }
+        }
+        let mut artists: Vec<(usize, String)> = counts.into_values().collect();
+        artists.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        artists.into_iter().take(2).map(|(_, name)| name).collect()
+    }
+
+    fn start_home_youtube_recommendations(&mut self, force: bool) {
+        if self.home_yt_recs_loading && !force {
+            return;
+        }
+        self.home_yt_recs_request_id = self.home_yt_recs_request_id.wrapping_add(1);
+        let request_id = self.home_yt_recs_request_id;
+        self.home_yt_recs_loading = true;
+        self.home_yt_recs_error = None;
+        let video_id = self.home_youtube_video_seed();
+        let seeds = self.home_youtube_artist_seeds();
+        let excluded = self.home_exclusion_keys();
+        let cookies = self.yt_cookies();
+        let tx = self.home_yt_recs_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result = youtube::recommendations(
+                video_id.as_deref(),
+                &seeds,
+                &excluded,
+                &cookies,
+                MAX_SEARCH_RESULTS,
+                force,
+            );
+            let _ = tx.send((request_id, result));
+            repaint.request_repaint();
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn dispatch_home_row_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: RowActions,
+        list: HomeListKind,
+    ) {
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ctx);
+            return;
+        }
+        if let Some(index) = actions.remove_from_cache {
+            if let Some(track) = self.home_track_at(list, index) {
+                let status = self.remove_cached_track(&track);
+                self.home_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
+            if let Some(track) = self.home_track_at(list, index) {
+                self.playlist_add_track = Some(track);
+            }
+        } else if let Some(index) = actions.play {
+            let tracks = match list {
+                HomeListKind::SoundCloudRecs => self.home_recommendations.clone(),
+                HomeListKind::YouTubeRecs => self.home_yt_recommendations.clone(),
+                HomeListKind::Search => self.home_results.clone(),
+            };
+            self.play_track_from_vec(tracks, index);
+        } else if let Some(index) = actions.queue {
+            if let Some(track) = self.home_track_at(list, index) {
+                if !self.queue.iter().any(|item| item.source == track.source) {
+                    self.queue.push(track);
+                }
+                self.queue_status = Some(
+                    i18n::tr(self.config.language)
+                        .status_added_to_queue
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    fn home_track_at(&self, list: HomeListKind, index: usize) -> Option<Track> {
+        match list {
+            HomeListKind::SoundCloudRecs => self.home_recommendations.get(index).cloned(),
+            HomeListKind::YouTubeRecs => self.home_yt_recommendations.get(index).cloned(),
+            HomeListKind::Search => self.home_results.get(index).cloned(),
+        }
     }
 
     fn start_home_recommendations(&mut self, force: bool) {
@@ -4240,6 +4434,23 @@ impl MusicApp {
                 }
             }
         }
+        while let Ok((request_id, result)) = self.home_yt_recs_rx.try_recv() {
+            if request_id != self.home_yt_recs_request_id {
+                continue;
+            }
+            received = true;
+            self.home_yt_recs_loading = false;
+            match result {
+                Ok(mut tracks) => {
+                    tracks.truncate(MAX_SEARCH_RESULTS);
+                    self.home_yt_recommendations = tracks;
+                    self.home_yt_recs_error = None;
+                }
+                Err(message) => {
+                    self.home_yt_recs_error = Some(message);
+                }
+            }
+        }
         if received {
             ctx.request_repaint();
         }
@@ -4255,11 +4466,13 @@ impl MusicApp {
         let t = i18n::tr(language);
 
         if self.home_input.trim().is_empty()
-            && self.home_recommendations.is_empty()
             && !self.home_recs_loading
+            && !self.home_yt_recs_loading
             && !self.home_recs_loaded
+            && (self.home_recommendations.is_empty() || self.home_yt_recommendations.is_empty())
         {
             self.start_home_recommendations(false);
+            self.start_home_youtube_recommendations(false);
         }
 
         let response = tab_search_input(
@@ -4344,11 +4557,14 @@ impl MusicApp {
             self.home_searching = false;
             self.home_results.clear();
             self.home_status = None;
-            if self.home_recommendations.is_empty()
-                && !self.home_recs_loading
+            if !self.home_recs_loading
+                && !self.home_yt_recs_loading
                 && !self.home_recs_loaded
+                && (self.home_recommendations.is_empty()
+                    || self.home_yt_recommendations.is_empty())
             {
                 self.start_home_recommendations(false);
+                self.start_home_youtube_recommendations(false);
             }
         }
         if submitted {
@@ -4357,6 +4573,7 @@ impl MusicApp {
         if refresh_clicked {
             if self.home_input.trim().is_empty() {
                 self.start_home_recommendations(true);
+                self.start_home_youtube_recommendations(true);
             } else {
                 self.start_home_search();
             }
@@ -4364,43 +4581,7 @@ impl MusicApp {
         ui.add_space(12.0);
 
         let showing_recommendations = self.home_input.trim().is_empty();
-        if showing_recommendations {
-            ui.add(
-                Label::new(
-                    RichText::new(t.recommendations)
-                        .size(16.0)
-                        .strong()
-                        .color(home_theme.text_primary),
-                )
-                .selectable(false),
-            );
-            ui.add_space(6.0);
-            if self.home_recs_loading && self.home_recommendations.is_empty() {
-                ui.add(
-                    Label::new(
-                        RichText::new(t.loading_online_tracks)
-                            .size(13.0)
-                            .color(home_theme.text_muted),
-                    )
-                    .selectable(false),
-                );
-            } else if self.home_recs_error.is_some() && self.home_recommendations.is_empty() {
-                let message = self
-                    .home_recs_error
-                    .clone()
-                    .unwrap_or_else(|| t.no_online_tracks.to_owned());
-                ui.add(
-                    Label::new(
-                        RichText::new(message)
-                            .size(13.0)
-                            .color(home_theme.text_muted),
-                    )
-                    .selectable(false),
-                );
-            } else if self.home_recommendations.is_empty() {
-                empty_state(ui, t.no_online_tracks);
-            }
-        } else if self.home_results.is_empty() {
+        if !showing_recommendations && self.home_results.is_empty() {
             if self.home_searching {
                 empty_state(ui, t.status_searching);
             } else if let Some(status) = self.home_status.clone().filter(|text| !text.is_empty())
@@ -4412,82 +4593,163 @@ impl MusicApp {
             return;
         }
 
-        let list_is_empty = if showing_recommendations {
-            self.home_recommendations.is_empty()
-        } else {
-            self.home_results.is_empty()
-        };
-        if list_is_empty {
-            return;
-        }
-
         let current_source = self.current_track().map(|track| track.source.clone());
         let is_playing = self.player.is_playing;
         let cache_dir = self.config.cache_dir();
-        let mut actions = RowActions::default();
-        let tracks: &[Track] = if showing_recommendations {
-            &self.home_recommendations
-        } else {
-            &self.home_results
+        let mut sc_actions = RowActions::default();
+        let mut yt_actions = RowActions::default();
+        let mut search_actions = RowActions::default();
+        let sc_loading = self.home_recs_loading;
+        let sc_error = self.home_recs_error.clone();
+        let yt_loading = self.home_yt_recs_loading;
+        let yt_error = self.home_yt_recs_error.clone();
+        let sc_tracks = &self.home_recommendations;
+        let yt_tracks = &self.home_yt_recommendations;
+        let search_tracks = &self.home_results;
+        let mut cover_loader = PlaylistCoverLoader {
+            cache_dir: &cache_dir,
+            art_cache: &self.art_cache,
+            art_pending: &mut self.art_pending,
+            art_req_tx: &self.art_req_tx,
+            art_requests_this_frame: &mut self.art_requests_this_frame,
         };
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                actions = render_soundcloud_rows(
-                    ui,
-                    &home_theme,
-                    language,
-                    &cache_dir,
-                    tracks,
-                    current_source.as_ref(),
-                    is_playing,
-                );
+                if showing_recommendations {
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.recommendations)
+                                .size(16.0)
+                                .strong()
+                                .color(home_theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.tab_soundcloud)
+                                .size(14.0)
+                                .strong()
+                                .color(home_theme.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    if sc_loading && sc_tracks.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.loading_online_tracks)
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else if let Some(message) =
+                        sc_error.as_deref().filter(|_| sc_tracks.is_empty())
+                    {
+                        ui.add(
+                            Label::new(
+                                RichText::new(short_error_message(message))
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else if sc_tracks.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.no_online_tracks)
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        sc_actions = render_track_list_rows(
+                            ui,
+                            &home_theme,
+                            language,
+                            &mut cover_loader,
+                            sc_tracks,
+                            current_source.as_ref(),
+                            is_playing,
+                        );
+                    }
+
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.tab_youtube)
+                                .size(14.0)
+                                .strong()
+                                .color(home_theme.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    if yt_loading && yt_tracks.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.loading_online_tracks)
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else if let Some(message) =
+                        yt_error.as_deref().filter(|_| yt_tracks.is_empty())
+                    {
+                        ui.add(
+                            Label::new(
+                                RichText::new(short_error_message(message))
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else if yt_tracks.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.no_online_tracks)
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        yt_actions = render_track_list_rows(
+                            ui,
+                            &home_theme,
+                            language,
+                            &mut cover_loader,
+                            yt_tracks,
+                            current_source.as_ref(),
+                            is_playing,
+                        );
+                    }
+                } else {
+                    search_actions = render_track_list_rows(
+                        ui,
+                        &home_theme,
+                        language,
+                        &mut cover_loader,
+                        search_tracks,
+                        current_source.as_ref(),
+                        is_playing,
+                    );
+                }
             });
 
-        if let Some(artist) = actions.artist {
-            self.open_artist(artist, ui.ctx());
-            return;
-        }
-        if let Some(index) = actions.remove_from_cache {
-            let track = if showing_recommendations {
-                self.home_recommendations.get(index).cloned()
-            } else {
-                self.home_results.get(index).cloned()
-            };
-            if let Some(track) = track {
-                let status = self.remove_cached_track(&track);
-                self.home_status = Some(status);
-            }
-        } else if let Some(index) = actions.add_to_playlist {
-            let track = if showing_recommendations {
-                self.home_recommendations.get(index).cloned()
-            } else {
-                self.home_results.get(index).cloned()
-            };
-            if let Some(track) = track {
-                self.playlist_add_track = Some(track);
-            }
-        } else if let Some(index) = actions.play {
-            let list = if showing_recommendations {
-                self.home_recommendations.clone()
-            } else {
-                self.home_results.clone()
-            };
-            self.play_track_from_vec(list, index);
-        } else if let Some(index) = actions.queue {
-            let track = if showing_recommendations {
-                self.home_recommendations.get(index).cloned()
-            } else {
-                self.home_results.get(index).cloned()
-            };
-            if let Some(track) = track {
-                if !self.queue.iter().any(|item| item.source == track.source) {
-                    self.queue.push(track);
-                }
-                self.queue_status = Some(t.status_added_to_queue.to_owned());
-            }
-        }
+        self.dispatch_home_row_actions(ui.ctx(), sc_actions, HomeListKind::SoundCloudRecs);
+        self.dispatch_home_row_actions(ui.ctx(), yt_actions, HomeListKind::YouTubeRecs);
+        self.dispatch_home_row_actions(ui.ctx(), search_actions, HomeListKind::Search);
     }
 
     fn queue_tab_ui(&mut self, ui: &mut egui::Ui) {
@@ -5722,7 +5984,7 @@ impl MusicApp {
         let current_source = self.current_track().map(|track| track.source.clone());
         let is_playing = self.player.is_playing;
         let cache_dir = self.config.cache_dir();
-        let mut actions = PlaylistDetailActions::default();
+        let mut actions = RowActions::default();
         let tracks_slice = &self.playlists[playlist_index].tracks;
         let mut cover_loader = PlaylistCoverLoader {
             cache_dir: &cache_dir,
@@ -6412,138 +6674,275 @@ fn render_track_rows(
     actions
 }
 
-fn render_soundcloud_rows(
+fn merge_row_actions(target: &mut RowActions, source: RowActions) {
+    if source.play.is_some() {
+        target.play = source.play;
+    }
+    if source.queue.is_some() {
+        target.queue = source.queue;
+    }
+    if source.add_to_playlist.is_some() {
+        target.add_to_playlist = source.add_to_playlist;
+    }
+    if source.remove_from_cache.is_some() {
+        target.remove_from_cache = source.remove_from_cache;
+    }
+    if source.artist.is_some() {
+        target.artist = source.artist;
+    }
+    if source.move_up.is_some() {
+        target.move_up = source.move_up;
+    }
+    if source.move_down.is_some() {
+        target.move_down = source.move_down;
+    }
+    if source.remove.is_some() {
+        target.remove = source.remove;
+    }
+    if source.reorder.is_some() {
+        target.reorder = source.reorder;
+    }
+}
+
+/// Единая строка трека: фиксированные колонки, обложка, обрезка названия/артиста.
+#[allow(clippy::too_many_arguments)]
+fn draw_track_row(
     ui: &mut egui::Ui,
     theme: &Theme,
     language: Language,
-    cache_dir: &Path,
-    tracks: &[Track],
-    current_source: Option<&TrackSource>,
+    track: &Track,
+    index: usize,
+    len: usize,
+    selected: bool,
     is_playing: bool,
+    cached: bool,
+    cover: Option<&TextureHandle>,
+    flags: TrackRowFlags,
 ) -> RowActions {
     let t = i18n::tr(language);
     let mut actions = RowActions::default();
+    let number_color = if selected {
+        theme.accent
+    } else {
+        theme.text_muted
+    };
+    let row_fill = if selected {
+        theme.active()
+    } else {
+        Color32::TRANSPARENT
+    };
+    let indicator = if selected && !flags.allow_drag {
+        if is_playing {
+            "⏸".to_owned()
+        } else {
+            "▶".to_owned()
+        }
+    } else {
+        format!("{:02}", index + 1)
+    };
 
-    for (index, track) in tracks.iter().enumerate() {
-        let selected = current_source.is_some_and(|source| source == &track.source);
-        let cached = cache::is_track_cached(cache_dir, track);
-        let indicator = if selected {
-            if is_playing {
-                "⏸".to_owned()
-            } else {
-                "▶".to_owned()
-            }
-        } else {
-            format!("{:02}", index + 1)
-        };
-        let indicator_color = if selected {
-            theme.accent
-        } else {
-            theme.text_muted
-        };
-        let row_fill = if selected {
-            theme.active()
-        } else {
-            Color32::TRANSPARENT
-        };
-        let mut remove_cache_clicked = false;
-        let mut play_clicked = false;
-        let mut artist_clicked = false;
+    let mut play_clicked = false;
+    let mut artist_clicked = false;
+    let mut queue_clicked = false;
+    let mut add_clicked = false;
+    let mut cache_clicked = false;
+    let mut remove_clicked = false;
+    let mut up_clicked = false;
+    let mut down_clicked = false;
 
-        Frame::none()
-            .fill(row_fill)
-            .rounding(Rounding::same(theme.radius_md()))
-            .inner_margin(Margin::symmetric(14.0, 8.0))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 40.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
+    let row_frame = Frame::none()
+        .fill(row_fill)
+        .rounding(Rounding::same(theme.radius_md()))
+        .inner_margin(Margin::symmetric(14.0, 8.0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 40.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let spacing = 6.0_f32;
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    let row_width = ui.available_width();
+                    let number_col_w = 28.0_f32;
+                    let cover_col_w = 36.0_f32;
+                    let duration_col_w = 45.0_f32;
+                    let play_col_w = 62.0_f32;
+                    let queue_col_w = 96.0_f32;
+                    let add_col_w = 98.0_f32;
+                    let move_col_w = 28.0_f32;
+                    let cache_col_w = 132.0_f32;
+                    let remove_col_w = 28.0_f32;
+                    let handle_combined = flags.allow_drag && flags.show_cover;
+
+                    let mut fixed_sum = 0.0_f32;
+                    let mut fixed_children = 0usize;
+                    if handle_combined {
+                        fixed_sum += number_col_w + spacing + cover_col_w;
+                        fixed_children += 1;
+                    } else {
+                        fixed_sum += number_col_w;
+                        fixed_children += 1;
+                        if flags.show_cover {
+                            fixed_sum += cover_col_w;
+                            fixed_children += 1;
+                        }
+                    }
+                    fixed_sum += duration_col_w + play_col_w + queue_col_w;
+                    fixed_children += 3;
+                    if !flags.allow_drag {
+                        fixed_sum += add_col_w;
+                        fixed_children += 1;
+                    }
+                    if flags.show_reorder_buttons {
+                        fixed_sum += move_col_w * 2.0;
+                        fixed_children += 2;
+                    }
+                    if flags.show_cache_action {
+                        fixed_sum += cache_col_w;
+                        fixed_children += 1;
+                    }
+                    if flags.allow_drag {
+                        fixed_sum += remove_col_w;
+                        fixed_children += 1;
+                    }
+                    let title_w =
+                        (row_width - fixed_sum - spacing * fixed_children as f32).max(80.0);
+                    let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
+
+                    if handle_combined {
+                        let handle_w = number_col_w + spacing + cover_col_w;
+                        let (handle_rect, handle_response) = ui.allocate_exact_size(
+                            egui::vec2(handle_w, 36.0),
+                            Sense::drag(),
+                        );
+                        handle_response.dnd_set_drag_payload(index);
+                        if handle_response.dragged() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        }
+                        let number_rect = egui::Rect::from_min_size(
+                            handle_rect.min,
+                            egui::vec2(number_col_w, handle_rect.height()),
+                        );
+                        ui.painter().text(
+                            number_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            indicator,
+                            FontId::proportional(13.0),
+                            number_color,
+                        );
+                        let cover_rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                handle_rect.left() + number_col_w + spacing,
+                                handle_rect.center().y - cover_col_w * 0.5,
+                            ),
+                            egui::vec2(cover_col_w, cover_col_w),
+                        );
+                        paint_sharp_cover_rect(
+                            ui,
+                            cover_rect,
+                            cover,
+                            theme,
+                            &artist_initials(&track.artist),
+                            12.0,
+                        );
+                    } else {
                         ui.add_sized(
-                            [30.0, 40.0],
+                            [number_col_w, 40.0],
                             Label::new(
                                 RichText::new(indicator)
                                     .size(13.0)
                                     .strong()
-                                    .color(indicator_color),
+                                    .color(number_color),
                             )
                             .selectable(false),
                         );
-
-                        let reserve = if cached { 420.0 } else { 345.0 };
-                        let title_w = (ui.available_width() - reserve).max(80.0);
-                        let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(title_w, text_h),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let title_response = ui.add(
-                                    Label::new(
-                                        RichText::new(&track.title)
-                                            .size(15.0)
-                                            .color(theme.text_primary),
-                                    )
-                                    .selectable(false)
-                                    .truncate(),
-                                );
-                                let title_click = title_response.interact(Sense::click());
-                                if title_click.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if title_click.clicked() {
-                                    play_clicked = true;
-                                }
-                                let artist_response = ui.add(
-                                    Label::new(
-                                        RichText::new(&track.artist)
-                                            .size(12.5)
-                                            .color(theme.text_muted),
-                                    )
-                                    .selectable(false)
-                                    .truncate(),
-                                );
-                                let artist_click =
-                                    artist_response.interact(Sense::click());
-                                if artist_click.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if artist_click.clicked() {
-                                    artist_clicked = true;
-                                }
-                            },
-                        );
-
-                        ui.add_sized(
-                            [42.0, 30.0],
-                            Label::new(
-                                RichText::new(format_time(track.duration_secs))
-                                    .size(13.0)
-                                    .color(theme.text_muted),
-                            )
-                            .selectable(false),
-                        );
-
-                        let play_button =
-                            Button::new(RichText::new(t.play).size(12.5).color(Color32::WHITE))
-                                .fill(theme.accent)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([68.0, 28.0], play_button).clicked() {
-                            play_clicked = true;
+                        if flags.show_cover {
+                            let (cover_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(cover_col_w, cover_col_w),
+                                Sense::hover(),
+                            );
+                            paint_sharp_cover_rect(
+                                ui,
+                                cover_rect,
+                                cover,
+                                theme,
+                                &artist_initials(&track.artist),
+                                12.0,
+                            );
                         }
+                    }
 
-                        let queue_button = Button::new(
-                            RichText::new(t.add_to_queue)
-                                .size(12.5)
-                                .color(theme.text_primary),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(title_w, text_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_width(title_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let title_response = ui.add(
+                                Label::new(
+                                    RichText::new(&track.title)
+                                        .size(15.0)
+                                        .color(theme.text_primary),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            );
+                            let title_click = title_response.interact(Sense::click());
+                            if title_click.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if title_click.clicked() {
+                                play_clicked = true;
+                            }
+                            let artist_response = ui.add(
+                                Label::new(
+                                    RichText::new(&track.artist)
+                                        .size(12.5)
+                                        .color(theme.text_muted),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            );
+                            let artist_click = artist_response.interact(Sense::click());
+                            if artist_click.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if artist_click.clicked() {
+                                artist_clicked = true;
+                            }
+                        },
+                    );
+
+                    ui.add_sized(
+                        [duration_col_w, 30.0],
+                        Label::new(
+                            RichText::new(format_time(track.duration_secs))
+                                .size(13.0)
+                                .color(theme.text_muted),
                         )
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([86.0, 28.0], queue_button).clicked() {
-                            actions.queue = Some(index);
-                        }
+                        .selectable(false),
+                    );
 
+                    let play_button =
+                        Button::new(RichText::new(t.play).size(12.5).color(Color32::WHITE))
+                            .fill(theme.accent)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm()));
+                    if ui.add_sized([play_col_w, 28.0], play_button).clicked() {
+                        play_clicked = true;
+                    }
+
+                    let queue_button = Button::new(
+                        RichText::new(t.add_to_queue_button)
+                            .size(12.0)
+                            .color(theme.text_muted),
+                    )
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(theme.radius_sm()));
+                    if ui.add_sized([queue_col_w, 28.0], queue_button).clicked() {
+                        queue_clicked = true;
+                    }
+
+                    if !flags.allow_drag {
                         let add_button = Button::new(
                             RichText::new(t.add_to_playlist_button)
                                 .size(12.0)
@@ -6551,51 +6950,231 @@ fn render_soundcloud_rows(
                         )
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([98.0, 28.0], add_button).clicked() {
-                            actions.add_to_playlist = Some(index);
+                        if ui.add_sized([add_col_w, 28.0], add_button).clicked() {
+                            add_clicked = true;
                         }
+                    }
 
+                    if flags.show_reorder_buttons {
+                        let up_button = Button::new(
+                            RichText::new("^").size(13.0).color(theme.text_muted),
+                        )
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui
+                            .add_enabled_ui(index > 0, |ui| {
+                                ui.add_sized([move_col_w, 28.0], up_button)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            up_clicked = true;
+                        }
+                        let down_button = Button::new(
+                            RichText::new("v").size(13.0).color(theme.text_muted),
+                        )
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui
+                            .add_enabled_ui(index + 1 < len, |ui| {
+                                ui.add_sized([move_col_w, 28.0], down_button)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            down_clicked = true;
+                        }
+                    }
+
+                    if flags.show_cache_action {
                         if cached {
                             let cache_button = Button::new(
-                                RichText::new(t.cached_badge)
-                                    .size(12.0)
+                                RichText::new(t.remove_from_cache)
+                                    .size(11.5)
                                     .color(theme.text_muted),
                             )
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(theme.radius_sm()));
-                            if ui
-                                .add_sized([64.0, 28.0], cache_button)
-                                .on_hover_text(t.remove_from_cache)
-                                .clicked()
-                            {
-                                remove_cache_clicked = true;
+                            if ui.add_sized([cache_col_w, 28.0], cache_button).clicked() {
+                                cache_clicked = true;
                             }
+                        } else {
+                            let _ = ui.allocate_exact_size(
+                                egui::vec2(cache_col_w, 28.0),
+                                Sense::hover(),
+                            );
                         }
-                    },
+                    }
+
+                    if flags.allow_drag {
+                        let remove_button = Button::new(
+                            RichText::new("×").size(14.0).color(theme.text_muted),
+                        )
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui
+                            .add_sized([remove_col_w, 28.0], remove_button)
+                            .on_hover_text(t.remove_from_playlist)
+                            .clicked()
+                        {
+                            remove_clicked = true;
+                        }
+                    }
+                },
+            );
+        });
+
+    if flags.allow_drag {
+        let row_response = row_frame.response;
+        let pointer = ui
+            .ctx()
+            .pointer_interact_pos()
+            .or_else(|| ui.ctx().input(|input| input.pointer.hover_pos()));
+        if let Some(pos) = pointer {
+            if row_response.contains_pointer()
+                && row_response.dnd_hover_payload::<usize>().is_some()
+            {
+                let line_y = if pos.y < row_response.rect.center().y {
+                    row_response.rect.top()
+                } else {
+                    row_response.rect.bottom()
+                };
+                ui.painter().hline(
+                    row_response.rect.x_range(),
+                    line_y,
+                    Stroke::new(2.0_f32, theme.accent),
                 );
-            });
-        if artist_clicked {
-            actions.artist = Some(track.artist.clone());
-        } else if play_clicked {
-            actions.play = Some(index);
-        } else if remove_cache_clicked {
-            actions.remove_from_cache = Some(index);
+            }
         }
+        if let Some(payload) = row_response.dnd_release_payload::<usize>() {
+            let source_index = *payload;
+            let insert_at = pointer
+                .map(|pos| {
+                    if pos.y < row_response.rect.center().y {
+                        index
+                    } else {
+                        index + 1
+                    }
+                })
+                .unwrap_or(index);
+            let mut target = insert_at;
+            if source_index < target {
+                target -= 1;
+            }
+            if source_index != target && target <= len {
+                actions.reorder = Some((source_index, target));
+            }
+        }
+    }
+
+    if artist_clicked {
+        actions.artist = Some(track.artist.clone());
+    } else if remove_clicked {
+        actions.remove = Some(index);
+    } else if cache_clicked {
+        actions.remove_from_cache = Some(index);
+    } else if add_clicked {
+        actions.add_to_playlist = Some(index);
+    } else if queue_clicked {
+        actions.queue = Some(index);
+    } else if up_clicked {
+        actions.move_up = Some(index);
+    } else if down_clicked {
+        actions.move_down = Some(index);
+    } else if play_clicked {
+        actions.play = Some(index);
     }
 
     actions
 }
 
-#[derive(Default)]
-struct PlaylistDetailActions {
-    play: Option<usize>,
-    queue: Option<usize>,
-    move_up: Option<usize>,
-    move_down: Option<usize>,
-    reorder: Option<(usize, usize)>,
-    remove_from_cache: Option<usize>,
-    remove: Option<usize>,
-    artist: Option<String>,
+#[allow(clippy::too_many_arguments)]
+fn render_track_rows_with_flags(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    tracks: &[Track],
+    current_source: Option<&TrackSource>,
+    is_playing: bool,
+    flags: TrackRowFlags,
+    visible_range: std::ops::Range<usize>,
+) -> RowActions {
+    let mut actions = RowActions::default();
+    let len = tracks.len();
+    for index in visible_range {
+        let Some(track) = tracks.get(index) else {
+            continue;
+        };
+        let selected = current_source.is_some_and(|source| source == &track.source);
+        let cached = cache::is_track_cached(cover_loader.cache_dir, track);
+        let cover = cover_loader.cover_for(track);
+        let row_actions = draw_track_row(
+            ui,
+            theme,
+            language,
+            track,
+            index,
+            len,
+            selected,
+            is_playing,
+            cached,
+            cover.as_ref(),
+            flags,
+        );
+        merge_row_actions(&mut actions, row_actions);
+    }
+    actions
+}
+
+/// Строки онлайн-списков: обложка, без drag, с play/queue/add/cache.
+fn render_track_list_rows(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    tracks: &[Track],
+    current_source: Option<&TrackSource>,
+    is_playing: bool,
+) -> RowActions {
+    let flags = TrackRowFlags {
+        show_cover: true,
+        allow_drag: false,
+        show_cache_action: true,
+        show_reorder_buttons: false,
+    };
+    let len = tracks.len();
+    render_track_rows_with_flags(
+        ui,
+        theme,
+        language,
+        cover_loader,
+        tracks,
+        current_source,
+        is_playing,
+        flags,
+        0..len,
+    )
+}
+
+fn render_soundcloud_rows(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    tracks: &[Track],
+    current_source: Option<&TrackSource>,
+    is_playing: bool,
+) -> RowActions {
+    render_track_list_rows(
+        ui,
+        theme,
+        language,
+        cover_loader,
+        tracks,
+        current_source,
+        is_playing,
+    )
 }
 
 /// Загрузчик компактных обложек для видимых строк плейлиста (через общий
@@ -6714,301 +7293,27 @@ fn render_playlist_detail_rows(
     language: Language,
     tracks: &[Track],
     current_source: Option<&TrackSource>,
-    _is_playing: bool,
+    is_playing: bool,
     cover_loader: &mut PlaylistCoverLoader<'_>,
     visible_range: std::ops::Range<usize>,
-) -> PlaylistDetailActions {
-    let t = i18n::tr(language);
-    let mut actions = PlaylistDetailActions::default();
-    let len = tracks.len();
-
-    for index in visible_range {
-        let Some(track) = tracks.get(index) else {
-            continue;
-        };
-        let selected = current_source.is_some_and(|source| source == &track.source);
-        let cached = cache::is_track_cached(cover_loader.cache_dir, track);
-        let cover_texture = cover_loader.cover_for(track);
-        let row_fill = if selected {
-            theme.active()
-        } else {
-            Color32::TRANSPARENT
-        };
-        let number_color = if selected {
-            theme.accent
-        } else {
-            theme.text_muted
-        };
-        let mut play_clicked = false;
-        let mut queue_clicked = false;
-        let mut up_clicked = false;
-        let mut down_clicked = false;
-        let mut cache_clicked = false;
-        let mut remove_clicked = false;
-        let mut artist_clicked = false;
-
-        let row_frame = Frame::none()
-            .fill(row_fill)
-            .rounding(Rounding::same(theme.radius_md()))
-            .inner_margin(Margin::symmetric(14.0, 8.0))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 40.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        let spacing = 6.0_f32;
-                        ui.spacing_mut().item_spacing.x = spacing;
-                        let row_width = ui.available_width();
-                        let drag_col_w = 28.0_f32;
-                        let cover_col_w = 36.0_f32;
-                        let handle_w = drag_col_w + spacing + cover_col_w;
-                        let duration_col_w = 45.0_f32;
-                        let play_col_w = 62.0_f32;
-                        let queue_col_w = 96.0_f32;
-                        let move_col_w = 28.0_f32;
-                        let cache_col_w = 132.0_f32;
-                        let remove_col_w = 28.0_f32;
-                        let controls_count = 7.0_f32;
-                        let fixed_controls_w = duration_col_w
-                            + play_col_w
-                            + queue_col_w
-                            + move_col_w * 2.0
-                            + cache_col_w
-                            + remove_col_w;
-                        let title_w = (row_width
-                            - handle_w
-                            - fixed_controls_w
-                            - spacing * (controls_count + 1.0))
-                            .max(80.0);
-                        let text_h = stacked_text_height(ui, 15.0, 12.5, 2.0);
-
-                        // Область перетаскивания: номер трека + обложка.
-                        let (handle_rect, handle_response) = ui.allocate_exact_size(
-                            egui::vec2(handle_w, 36.0),
-                            Sense::drag(),
-                        );
-                        handle_response.dnd_set_drag_payload(index);
-                        if handle_response.dragged() {
-                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-                        }
-                        let source_index = index;
-                        let number_rect = egui::Rect::from_min_size(
-                            handle_rect.min,
-                            egui::vec2(drag_col_w, handle_rect.height()),
-                        );
-                        ui.painter().text(
-                            number_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            format!("{:02}", source_index + 1),
-                            FontId::proportional(13.0),
-                            number_color,
-                        );
-                        let cover_rect = egui::Rect::from_min_size(
-                            egui::pos2(
-                                handle_rect.left() + drag_col_w + spacing,
-                                handle_rect.center().y - cover_col_w * 0.5,
-                            ),
-                            egui::vec2(cover_col_w, cover_col_w),
-                        );
-                        paint_sharp_cover_rect(
-                            ui,
-                            cover_rect,
-                            cover_texture.as_ref(),
-                            theme,
-                            &artist_initials(&track.artist),
-                            12.0,
-                        );
-
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(title_w, text_h),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(title_w);
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&track.title)
-                                            .size(15.0)
-                                            .color(theme.text_primary),
-                                    )
-                                    .selectable(false)
-                                    .truncate(),
-                                );
-                                let artist_response = ui.add(
-                                    Label::new(
-                                        RichText::new(&track.artist)
-                                            .size(12.5)
-                                            .color(theme.text_muted),
-                                    )
-                                    .selectable(false)
-                                    .truncate(),
-                                );
-                                let artist_click =
-                                    artist_response.interact(Sense::click());
-                                if artist_click.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if artist_click.clicked() {
-                                    artist_clicked = true;
-                                }
-                            },
-                        );
-
-                        ui.add_sized(
-                            [duration_col_w, 30.0],
-                            Label::new(
-                                RichText::new(format_time(track.duration_secs))
-                                    .size(13.0)
-                                    .color(theme.text_muted),
-                            )
-                            .selectable(false),
-                        );
-
-                        let play_button = Button::new(
-                            RichText::new(t.play).size(12.5).color(Color32::WHITE),
-                        )
-                        .fill(theme.accent)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([play_col_w, 28.0], play_button).clicked() {
-                            play_clicked = true;
-                        }
-
-                        let queue_button = Button::new(
-                            RichText::new(t.add_to_queue_button)
-                                .size(12.0)
-                                .color(theme.text_muted),
-                        )
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([queue_col_w, 28.0], queue_button).clicked() {
-                            queue_clicked = true;
-                        }
-
-                        let up_button = Button::new(
-                            RichText::new("^").size(13.0).color(theme.text_muted),
-                        )
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui
-                            .add_enabled_ui(index > 0, |ui| {
-                                ui.add_sized([move_col_w, 28.0], up_button)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            up_clicked = true;
-                        }
-
-                        let down_button = Button::new(
-                            RichText::new("v").size(13.0).color(theme.text_muted),
-                        )
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui
-                            .add_enabled_ui(index + 1 < len, |ui| {
-                                ui.add_sized([move_col_w, 28.0], down_button)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            down_clicked = true;
-                        }
-
-                        // Колонка кэша фиксированной ширины даже без кнопки.
-                        if cached {
-                            let cache_button = Button::new(
-                                RichText::new(t.remove_from_cache)
-                                    .size(11.5)
-                                    .color(theme.text_muted),
-                            )
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(theme.radius_sm()));
-                            if ui.add_sized([cache_col_w, 28.0], cache_button).clicked() {
-                                cache_clicked = true;
-                            }
-                        } else {
-                            let _ = ui.allocate_exact_size(
-                                egui::vec2(cache_col_w, 28.0),
-                                Sense::hover(),
-                            );
-                        }
-
-                        let remove_button = Button::new(
-                            RichText::new("×").size(14.0).color(theme.text_muted),
-                        )
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui
-                            .add_sized([remove_col_w, 28.0], remove_button)
-                            .on_hover_text(t.remove_from_playlist)
-                            .clicked()
-                        {
-                            remove_clicked = true;
-                        }
-                    },
-                );
-            });
-
-        let row_response = row_frame.response;
-        let pointer = ui
-            .ctx()
-            .pointer_interact_pos()
-            .or_else(|| ui.ctx().input(|input| input.pointer.hover_pos()));
-        if let Some(pos) = pointer {
-            if row_response.contains_pointer()
-                && row_response.dnd_hover_payload::<usize>().is_some()
-            {
-                let line_y = if pos.y < row_response.rect.center().y {
-                    row_response.rect.top()
-                } else {
-                    row_response.rect.bottom()
-                };
-                ui.painter().hline(
-                    row_response.rect.x_range(),
-                    line_y,
-                    Stroke::new(2.0_f32, theme.accent),
-                );
-            }
-        }
-        if let Some(payload) = row_response.dnd_release_payload::<usize>() {
-            let source_index = *payload;
-            let insert_at = pointer
-                .map(|pos| {
-                    if pos.y < row_response.rect.center().y {
-                        index
-                    } else {
-                        index + 1
-                    }
-                })
-                .unwrap_or(index);
-            let mut target = insert_at;
-            if source_index < target {
-                target -= 1;
-            }
-            if source_index != target && target <= len {
-                actions.reorder = Some((source_index, target));
-            }
-        }
-
-        if artist_clicked {
-            actions.artist = Some(track.artist.clone());
-        } else if play_clicked {
-            actions.play = Some(index);
-        } else if queue_clicked {
-            actions.queue = Some(index);
-        } else if up_clicked {
-            actions.move_up = Some(index);
-        } else if down_clicked {
-            actions.move_down = Some(index);
-        } else if cache_clicked {
-            actions.remove_from_cache = Some(index);
-        } else if remove_clicked {
-            actions.remove = Some(index);
-        }
-    }
-
-    actions
+) -> RowActions {
+    let flags = TrackRowFlags {
+        show_cover: true,
+        allow_drag: true,
+        show_cache_action: true,
+        show_reorder_buttons: true,
+    };
+    render_track_rows_with_flags(
+        ui,
+        theme,
+        language,
+        cover_loader,
+        tracks,
+        current_source,
+        is_playing,
+        flags,
+        visible_range,
+    )
 }
 
 fn pick_next_index(
@@ -7607,6 +7912,18 @@ fn combined_online_tracks(data: &ArtistOnlineData) -> Vec<ArtistOnlineTrack> {
 
 fn normalize_search_query(query: &str) -> String {
     query.trim().to_lowercase()
+}
+
+/// Короткая строка ошибки для секции Home (первая строка, ограниченная длина).
+fn short_error_message(message: &str) -> String {
+    let line = message.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 140 {
+        let mut shortened: String = line.chars().take(140).collect();
+        shortened.push('…');
+        shortened
+    } else {
+        line.to_owned()
+    }
 }
 
 fn rank_name(name: &str, query: &str) -> i32 {

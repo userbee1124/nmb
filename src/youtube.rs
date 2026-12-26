@@ -1,11 +1,17 @@
 // Модуль YouTube ещё интегрируется в UI; публичный API используется тестами и будущими экранами.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use crate::models::{Track, TrackSource};
+
+const RECOMMENDATION_CACHE_LIMIT: usize = 12;
+const RECOMMENDATION_FETCH_LIMIT: usize = 25;
+const DEFAULT_RECOMMENDATION_QUERY: &str = "music mix";
 
 /// Конфигурация cookies для yt-dlp.
 #[derive(Clone, Debug)]
@@ -507,6 +513,156 @@ pub fn fetch_related(
     Ok(tracks)
 }
 
+struct RecommendationCache {
+    entries: HashMap<String, Vec<Track>>,
+    order: VecDeque<String>,
+}
+
+fn recommendation_cache() -> &'static Mutex<RecommendationCache> {
+    static CACHE: OnceLock<Mutex<RecommendationCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(RecommendationCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+fn recommendation_cache_get(key: &str) -> Option<Vec<Track>> {
+    let cache = recommendation_cache().lock().ok()?;
+    cache.entries.get(key).cloned()
+}
+
+fn recommendation_cache_put(key: String, tracks: Vec<Track>) {
+    let Ok(mut cache) = recommendation_cache().lock() else {
+        return;
+    };
+    if !cache.entries.contains_key(&key) {
+        cache.order.push_back(key.clone());
+    }
+    cache.entries.insert(key, tracks);
+    while cache.entries.len() > RECOMMENDATION_CACHE_LIMIT {
+        let Some(old) = cache.order.pop_front() else {
+            break;
+        };
+        cache.entries.remove(&old);
+    }
+}
+
+fn clear_recommendation_cache() {
+    if let Ok(mut cache) = recommendation_cache().lock() {
+        cache.entries.clear();
+        cache.order.clear();
+    }
+}
+
+fn filter_recommendation_candidates(
+    candidates: Vec<Track>,
+    exclude_keys: &HashSet<String>,
+    limit: usize,
+) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for track in candidates {
+        let key = crate::soundcloud::track_dedup_key(&track);
+        if exclude_keys.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        result.push(track);
+        if result.len() >= limit {
+            break;
+        }
+    }
+    result
+}
+
+/// Рекомендации YouTube: микс по недавнему видео или поиск по артистам/дефолту.
+pub fn recommendations(
+    video_id: Option<&str>,
+    seeds: &[String],
+    exclude_keys: &HashSet<String>,
+    cookies: &YtDlpCookies,
+    limit: usize,
+    force_refresh: bool,
+) -> Result<Vec<Track>, String> {
+    let video_id = video_id.map(str::trim).filter(|id| !id.is_empty());
+    let mut queries = Vec::new();
+    if video_id.is_none() {
+        let mut seen = HashSet::new();
+        for seed in seeds {
+            let seed = seed.trim();
+            if seed.is_empty() {
+                continue;
+            }
+            let key = seed.to_lowercase();
+            if seen.insert(key) {
+                queries.push(seed.to_owned());
+            }
+            if queries.len() >= 2 {
+                break;
+            }
+        }
+        if queries.is_empty() {
+            queries.push(DEFAULT_RECOMMENDATION_QUERY.to_owned());
+        }
+    }
+
+    let cache_key = match video_id {
+        Some(id) => format!("mix:{id}"),
+        None => format!(
+            "seeds:{}",
+            queries
+                .iter()
+                .map(|query| query.to_lowercase())
+                .collect::<Vec<_>>()
+                .join("|")
+        ),
+    };
+
+    let mut candidates = if force_refresh {
+        None
+    } else {
+        recommendation_cache_get(&cache_key)
+    };
+    if candidates.is_none() {
+        let mut fetched = if let Some(id) = video_id {
+            fetch_related(id, RECOMMENDATION_FETCH_LIMIT, cookies)?
+        } else {
+            let mut collected = Vec::new();
+            let mut any_ok = false;
+            let mut last_error = None;
+            for query in &queries {
+                match search_tracks(query.clone(), RECOMMENDATION_FETCH_LIMIT, cookies) {
+                    Ok(tracks) => {
+                        any_ok = true;
+                        collected.extend(tracks);
+                    }
+                    Err(err) => last_error = Some(err),
+                }
+            }
+            if !any_ok && collected.is_empty() {
+                return Err(last_error.unwrap_or_else(|| {
+                    "Не удалось загрузить рекомендации YouTube".to_owned()
+                }));
+            }
+            collected
+        };
+        let mut seen = HashSet::new();
+        fetched.retain(|track| {
+            seen.insert(crate::soundcloud::track_dedup_key(track))
+        });
+        fetched.truncate(RECOMMENDATION_FETCH_LIMIT);
+        recommendation_cache_put(cache_key, fetched.clone());
+        candidates = Some(fetched);
+    }
+
+    Ok(filter_recommendation_candidates(
+        candidates.unwrap_or_default(),
+        exclude_keys,
+        limit.clamp(1, 50),
+    ))
+}
+
 /// Получает прямую ссылку на лучший аудиопоток для видео.
 pub fn resolve_audio_url(video_id: &str, cookies: &YtDlpCookies) -> Result<String, String> {
     let video_id = video_id.trim();
@@ -900,6 +1056,51 @@ mod tests {
         assert!(args.iter().any(|arg| arg == &file_text));
         assert!(format_expired_cookies_error(&file_cookies).contains("протухли"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rec_track(id: &str, artist: &str, title: &str) -> Track {
+        Track {
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            duration_secs: 60,
+            source: TrackSource::YouTube(id.to_owned()),
+            cover_art: None,
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn youtube_recommendations_filter_dedup_and_exclude() {
+        let candidates = vec![
+            rec_track("aaaaaaaaaaa", "Artist", "Song"),
+            rec_track("bbbbbbbbbbb", " artist ", "song"),
+            rec_track("ccccccccccc", "Other", "Keep"),
+            rec_track("ddddddddddd", "Excluded", "Nope"),
+        ];
+        let mut exclude = HashSet::new();
+        exclude.insert(crate::soundcloud::track_dedup_key(&rec_track(
+            "eeeeeeeeeee",
+            "Excluded",
+            "Nope",
+        )));
+        let filtered = filter_recommendation_candidates(candidates, &exclude, 10);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].title, "Song");
+        assert_eq!(filtered[1].title, "Keep");
+    }
+
+    #[test]
+    fn youtube_recommendation_cache_is_bounded() {
+        clear_recommendation_cache();
+        for index in 0..(RECOMMENDATION_CACHE_LIMIT + 5) {
+            recommendation_cache_put(format!("k{index}"), Vec::new());
+        }
+        let cache = recommendation_cache().lock().unwrap();
+        assert_eq!(cache.entries.len(), RECOMMENDATION_CACHE_LIMIT);
+        assert!(!cache.entries.contains_key("k0"));
+        assert!(cache.entries.contains_key("k12"));
+        drop(cache);
+        clear_recommendation_cache();
     }
 }
 
