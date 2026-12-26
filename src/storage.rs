@@ -119,6 +119,10 @@ fn load_config_from(dir: &Path) -> AppConfig {
         config.animation_speed = 1.0;
     }
     config.animation_speed = config.animation_speed.clamp(0.5, 2.5);
+    if !config.ui_scale.is_finite() {
+        config.ui_scale = 1.0;
+    }
+    config.ui_scale = config.ui_scale.clamp(0.8, 1.5);
     config.theme.sanitize();
     for theme in &mut config.custom_themes {
         theme.sanitize();

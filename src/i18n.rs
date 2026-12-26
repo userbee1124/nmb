@@ -267,6 +267,8 @@ pub struct Strings {
     pub spectrum_placeholder: &'static str,
     /// Подпись «URL скопирован».
     pub url_copied: &'static str,
+    /// Настройка масштаба интерфейса.
+    pub ui_scale: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -463,6 +465,7 @@ static EN: Strings = Strings {
     open_source: "Open source",
     spectrum_placeholder: "Spectrum (soon)",
     url_copied: "URL copied",
+    ui_scale: "UI scale",
 };
 
 static RU: Strings = Strings {
@@ -655,6 +658,7 @@ static RU: Strings = Strings {
     open_source: "Открыть источник",
     spectrum_placeholder: "Спектр (скоро)",
     url_copied: "URL скопирован",
+    ui_scale: "Масштаб интерфейса",
 };
 
 #[cfg(test)]

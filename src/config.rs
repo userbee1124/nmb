@@ -29,6 +29,13 @@ fn default_animation_speed() -> f32 {
     1.0
 }
 
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+/// Доступные пресеты масштаба интерфейса.
+pub const UI_SCALE_OPTIONS: [f32; 4] = [0.9, 1.0, 1.15, 1.25];
+
 /// Режим микро-анимаций интерфейса.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,6 +107,9 @@ pub struct AppConfig {
     /// Скорость/интенсивность анимаций (0.5..=2.5, 1.0 — обычная).
     #[serde(default = "default_animation_speed")]
     pub animation_speed: f32,
+    /// Масштаб интерфейса (zoom factor egui, 1.0 — базовый).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
 }
 
 impl Default for AppConfig {
@@ -127,6 +137,7 @@ impl Default for AppConfig {
             search_history: Vec::new(),
             animations: AnimationsMode::On,
             animation_speed: default_animation_speed(),
+            ui_scale: default_ui_scale(),
         }
     }
 }
@@ -202,9 +213,12 @@ mod tests {
 
         assert_eq!(legacy.animations, AnimationsMode::On);
         assert!((legacy.animation_speed - 1.0).abs() < f32::EPSILON);
+        assert!((legacy.ui_scale - 1.0).abs() < f32::EPSILON);
         let reduced: AppConfig =
             serde_json::from_str(r#"{"animations":"reduced","animation_speed":1.5}"#).unwrap();
         assert_eq!(reduced.animations, AnimationsMode::Reduced);
         assert!((reduced.animation_speed - 1.5).abs() < f32::EPSILON);
+        let scaled: AppConfig = serde_json::from_str(r#"{"ui_scale":1.25}"#).unwrap();
+        assert!((scaled.ui_scale - 1.25).abs() < f32::EPSILON);
     }
 }

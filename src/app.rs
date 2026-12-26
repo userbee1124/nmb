@@ -14,7 +14,9 @@ use walkdir::WalkDir;
 
 use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent, AudioStatus};
 use crate::cache;
-use crate::config::{AnimationsMode, AppConfig, YoutubeCookiesMode, MAX_SEARCH_HISTORY};
+use crate::config::{
+    AnimationsMode, AppConfig, YoutubeCookiesMode, MAX_SEARCH_HISTORY, UI_SCALE_OPTIONS,
+};
 use crate::covers;
 use crate::db;
 use crate::i18n::{self, Language};
@@ -2670,7 +2672,7 @@ impl MusicApp {
                         )
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
+                        .rounding(Rounding::same(theme.radius_sharp()));
                         let response = ui.add(button);
                         if active_t > 0.01 {
                             ui.painter().hline(
@@ -2694,7 +2696,7 @@ impl MusicApp {
                                 .color(theme.text_muted),
                         )
                         .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
+                        .rounding(Rounding::same(theme.radius_sharp()));
                         if ui.add(close_button).on_hover_text(t.close).clicked() {
                             close_clicked = true;
                         }
@@ -2773,24 +2775,25 @@ impl MusicApp {
             .id_salt("right_panel_now_playing_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
                 let side = ui.available_width().clamp(120.0, 280.0);
                 let (cover_rect, _) =
                     ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
-                paint_cover_rect(
+                paint_cover_rect_rounding(
                     ui,
                     cover_rect,
                     cover.as_ref(),
                     theme,
                     &artist_initials(&track.artist),
                     (side * 0.18).clamp(20.0, 46.0),
+                    Rounding::same(theme.radius_sharp()),
                 );
                 ui.add_space(2.0);
 
                 let title_response = marquee_text(
                     ui,
                     &track.title,
-                    15.5,
+                    17.0,
                     theme.text_primary,
                     ui.available_width(),
                     self.player.is_playing,
@@ -2802,7 +2805,7 @@ impl MusicApp {
                 let artist_response = ui.add(
                     Label::new(
                         RichText::new(&track.artist)
-                            .size(12.0)
+                            .size(13.5)
                             .color(theme.accent),
                     )
                     .selectable(false)
@@ -2824,7 +2827,7 @@ impl MusicApp {
                     ui.add(
                         Label::new(
                             RichText::new(source_label)
-                                .size(10.5)
+                                .size(11.5)
                                 .color(theme.text_muted),
                         )
                         .selectable(false),
@@ -2833,7 +2836,7 @@ impl MusicApp {
                         ui.add(
                             Label::new(
                                 RichText::new(format_time(track.duration_secs))
-                                    .size(10.5)
+                                    .size(11.5)
                                     .color(theme.text_muted),
                             )
                             .selectable(false),
@@ -2848,13 +2851,13 @@ impl MusicApp {
                 );
                 ui.painter().rect_filled(
                     spectrum_rect,
-                    Rounding::same(theme.radius_md()),
+                    Rounding::same(theme.radius_sharp()),
                     theme.surface,
                 );
                 if theme.border_width > 0.0 {
                     ui.painter().rect_stroke(
                         spectrum_rect,
-                        Rounding::same(theme.radius_md()),
+                        Rounding::same(theme.radius_sharp()),
                         theme.border_stroke(),
                     );
                 }
@@ -2867,56 +2870,56 @@ impl MusicApp {
                     spectrum_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     t.spectrum_placeholder,
-                    FontId::proportional(10.0),
+                    FontId::proportional(11.0),
                     theme.text_muted,
                 );
 
                 ui.horizontal(|ui| {
-                    let total = 28.0 + 34.0 + 28.0 + 2.0 * 6.0;
+                    let total = 30.0 + 36.0 + 30.0 + 2.0 * 6.0;
                     let pad = ((ui.available_width() - total) * 0.5).max(0.0);
                     ui.add_space(pad);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let prev_hover = hover_anim_for_next(ui, ui.id().with("drawer_prev"), egui::vec2(28.0, 28.0));
+                    let prev_hover = hover_anim_for_next(ui, ui.id().with("drawer_prev"), egui::vec2(30.0, 30.0));
                     if ui
                         .add_sized(
-                            [28.0, 28.0],
-                            Button::new(RichText::new("⏮").size(13.5).color(theme.text_primary))
+                            [30.0, 30.0],
+                            Button::new(RichText::new("⏮").size(15.0).color(theme.text_primary))
                                 .fill(lerp_color(Color32::TRANSPARENT, theme.hover(), prev_hover))
                                 .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(theme.radius_sm())),
+                                .rounding(Rounding::same(theme.radius_sharp())),
                         )
                         .on_hover_text(t.prev)
                         .clicked()
                     {
                         prev_clicked = true;
                     }
-                    let play_hover = hover_anim_for_next(ui, ui.id().with("drawer_play"), egui::vec2(34.0, 34.0));
+                    let play_hover = hover_anim_for_next(ui, ui.id().with("drawer_play"), egui::vec2(36.0, 36.0));
                     let play_glyph = if self.player.is_playing { "⏸" } else { "▶" };
                     if ui
                         .add_sized(
-                            [34.0, 34.0],
+                            [36.0, 36.0],
                             Button::new(
                                 RichText::new(play_glyph)
-                                    .size(15.0)
+                                    .size(17.0)
                                     .color(Color32::WHITE),
                             )
                             .fill(lerp_color(theme.accent, theme.accent_hover, play_hover))
                             .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(theme.radius_sm())),
+                            .rounding(Rounding::same(theme.radius_sharp())),
                         )
                         .on_hover_text(t.play_pause_tooltip)
                         .clicked()
                     {
                         play_clicked = true;
                     }
-                    let next_hover = hover_anim_for_next(ui, ui.id().with("drawer_next"), egui::vec2(28.0, 28.0));
+                    let next_hover = hover_anim_for_next(ui, ui.id().with("drawer_next"), egui::vec2(30.0, 30.0));
                     if ui
                         .add_sized(
-                            [28.0, 28.0],
-                            Button::new(RichText::new("⏭").size(13.5).color(theme.text_primary))
+                            [30.0, 30.0],
+                            Button::new(RichText::new("⏭").size(15.0).color(theme.text_primary))
                                 .fill(lerp_color(Color32::TRANSPARENT, theme.hover(), next_hover))
                                 .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(theme.radius_sm())),
+                                .rounding(Rounding::same(theme.radius_sharp())),
                         )
                         .on_hover_text(t.next)
                         .clicked()
@@ -2925,66 +2928,94 @@ impl MusicApp {
                     }
                 });
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    let like_label = if liked {
-                        format!("♥ {}", t.like)
-                    } else {
-                        format!("♡ {}", t.like)
-                    };
-                    let like_btn = Button::new(
-                        RichText::new(like_label).size(11.0).color(if liked {
-                            theme.accent
-                        } else {
-                            theme.text_primary
-                        }),
-                    )
-                    .fill(theme.surface)
-                    .stroke(theme.border_stroke())
-                    .rounding(Rounding::same(theme.radius_sm()));
-                    if ui.add(like_btn).clicked() {
-                        like_clicked = true;
-                    }
-                    let save_btn = Button::new(
-                        RichText::new(t.save)
-                            .size(11.0)
-                            .color(theme.text_primary),
-                    )
-                    .fill(theme.surface)
-                    .stroke(theme.border_stroke())
-                    .rounding(Rounding::same(theme.radius_sm()));
-                    if ui.add(save_btn).clicked() {
-                        save_clicked = true;
-                    }
-                    let copy_btn = Button::new(
-                        RichText::new(t.copy_url)
-                            .size(11.0)
-                            .color(theme.text_primary),
-                    )
-                    .fill(theme.surface)
-                    .stroke(theme.border_stroke())
-                    .rounding(Rounding::same(theme.radius_sm()));
-                    if ui.add(copy_btn).clicked() {
-                        copy_clicked = true;
-                    }
-                    let open_btn = Button::new(
-                        RichText::new(t.open_source)
-                            .size(11.0)
-                            .color(theme.text_primary),
-                    )
-                    .fill(theme.surface)
-                    .stroke(theme.border_stroke())
-                    .rounding(Rounding::same(theme.radius_sm()));
-                    if ui.add(open_btn).clicked() {
-                        open_clicked = true;
-                    }
+                let action_gap = 2.0_f32;
+                let action_w = ((ui.available_width() - action_gap) * 0.5).max(56.0);
+                let action_h = 28.0_f32;
+                let like_label = if liked {
+                    format!("♥ {}", t.like)
+                } else {
+                    format!("♡ {}", t.like)
+                };
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(action_gap, action_gap);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = action_gap;
+                        let like_hover = hover_anim_for_next(
+                            ui,
+                            ui.id().with("drawer_like"),
+                            egui::vec2(action_w, action_h),
+                        );
+                        let save_hover = hover_anim_for_next(
+                            ui,
+                            ui.id().with("drawer_save"),
+                            egui::vec2(action_w, action_h),
+                        );
+                        let like_btn = Button::new(
+                            RichText::new(like_label).size(12.0).color(if liked {
+                                theme.accent
+                            } else {
+                                theme.text_primary
+                            }),
+                        )
+                        .fill(lerp_color(theme.surface, theme.hover(), like_hover))
+                        .stroke(theme.border_stroke())
+                        .rounding(Rounding::same(theme.radius_sharp()));
+                        if ui.add_sized([action_w, action_h], like_btn).clicked() {
+                            like_clicked = true;
+                        }
+                        let save_btn = Button::new(
+                            RichText::new(t.save)
+                                .size(12.0)
+                                .color(theme.text_primary),
+                        )
+                        .fill(lerp_color(theme.surface, theme.hover(), save_hover))
+                        .stroke(theme.border_stroke())
+                        .rounding(Rounding::same(theme.radius_sharp()));
+                        if ui.add_sized([action_w, action_h], save_btn).clicked() {
+                            save_clicked = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = action_gap;
+                        let copy_hover = hover_anim_for_next(
+                            ui,
+                            ui.id().with("drawer_copy"),
+                            egui::vec2(action_w, action_h),
+                        );
+                        let open_hover = hover_anim_for_next(
+                            ui,
+                            ui.id().with("drawer_open"),
+                            egui::vec2(action_w, action_h),
+                        );
+                        let copy_btn = Button::new(
+                            RichText::new(t.copy_url)
+                                .size(12.0)
+                                .color(theme.text_primary),
+                        )
+                        .fill(lerp_color(theme.surface, theme.hover(), copy_hover))
+                        .stroke(theme.border_stroke())
+                        .rounding(Rounding::same(theme.radius_sharp()));
+                        if ui.add_sized([action_w, action_h], copy_btn).clicked() {
+                            copy_clicked = true;
+                        }
+                        let open_btn = Button::new(
+                            RichText::new(t.open_source)
+                                .size(12.0)
+                                .color(theme.text_primary),
+                        )
+                        .fill(lerp_color(theme.surface, theme.hover(), open_hover))
+                        .stroke(theme.border_stroke())
+                        .rounding(Rounding::same(theme.radius_sharp()));
+                        if ui.add_sized([action_w, action_h], open_btn).clicked() {
+                            open_clicked = true;
+                        }
+                    });
                 });
                 if let Some(notice) = self.right_panel_notice.clone() {
                     ui.add(
                         Label::new(
                             RichText::new(notice)
-                                .size(10.5)
+                                .size(11.5)
                                 .color(theme.accent),
                         )
                         .selectable(false),
@@ -6828,6 +6859,32 @@ impl MusicApp {
             apply_ui_animations(ui.ctx(), self.config.animations, self.config.animation_speed);
             self.persist_config();
         }
+        let mut ui_scale = self.config.ui_scale;
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [260.0, 24.0],
+                Label::new(
+                    RichText::new(t.ui_scale)
+                        .size(13.0)
+                        .color(theme.text_primary),
+                )
+                .selectable(false),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for option in UI_SCALE_OPTIONS.iter().rev().copied() {
+                    ui.selectable_value(
+                        &mut ui_scale,
+                        option,
+                        format!("{}%", (option * 100.0).round() as i32),
+                    );
+                }
+            });
+        });
+        if (ui_scale - self.config.ui_scale).abs() > 0.001 {
+            self.config.ui_scale = ui_scale.clamp(0.8, 1.5);
+            ui.ctx().set_zoom_factor(self.config.ui_scale);
+            self.persist_config();
+        }
 
         // --- YouTube Cookies: режим и путь/браузер (сами cookies не храним) ---
         settings_section_header(ui, &theme, t.cookies);
@@ -9227,16 +9284,17 @@ fn paint_sharp_cover_rect(
     placeholder: &str,
     icon_size: f32,
 ) {
+    let rounding = Rounding::same(theme.radius_sharp());
     if let Some(texture) = texture {
         egui::Image::new(egui::load::SizedTexture::new(texture.id(), rect.size()))
             .fit_to_exact_size(rect.size())
-            .rounding(Rounding::ZERO)
+            .rounding(rounding)
             .paint_at(ui, rect);
     } else {
         ui.painter()
-            .rect_filled(rect, Rounding::ZERO, theme.active());
+            .rect_filled(rect, rounding, theme.active());
         ui.painter()
-            .rect_stroke(rect, Rounding::ZERO, theme.border_stroke());
+            .rect_stroke(rect, rounding, theme.border_stroke());
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -9255,7 +9313,27 @@ fn paint_cover_rect(
     placeholder: &str,
     icon_size: f32,
 ) {
-    let rounding = Rounding::same(theme.radius_md());
+    paint_cover_rect_rounding(
+        ui,
+        rect,
+        texture,
+        theme,
+        placeholder,
+        icon_size,
+        Rounding::same(theme.radius_md()),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cover_rect_rounding(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    texture: Option<&TextureHandle>,
+    theme: &Theme,
+    placeholder: &str,
+    icon_size: f32,
+    rounding: Rounding,
+) {
     if let Some(texture) = texture {
         egui::Image::new(egui::load::SizedTexture::new(texture.id(), rect.size()))
             .fit_to_exact_size(rect.size())
@@ -9611,6 +9689,7 @@ fn handle_natural_finish(
 impl eframe::App for MusicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.art_requests_this_frame = 0;
+        ctx.set_zoom_factor(self.config.ui_scale.clamp(0.8, 1.5));
         apply_ui_animations(ctx, self.config.animations, self.config.animation_speed);
         self.ensure_active_tab_visible();
         let media_keys_were_enabled = self.media_keys.is_enabled();
