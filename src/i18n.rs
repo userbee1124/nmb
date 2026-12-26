@@ -208,6 +208,12 @@ pub struct Strings {
     pub recommendations: &'static str,
     /// Кнопка очистки строки поиска.
     pub clear_search: &'static str,
+    /// Секция настроек «Внешний вид».
+    pub appearance: &'static str,
+    /// Секция настроек «Боковая панель».
+    pub sidebar: &'static str,
+    /// Секция настроек «Аудио / Поведение».
+    pub audio_behavior: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -372,6 +378,9 @@ static EN: Strings = Strings {
     refresh: "Refresh",
     recommendations: "Recommended",
     clear_search: "Clear",
+    appearance: "Appearance",
+    sidebar: "Sidebar",
+    audio_behavior: "Audio / Behavior",
 };
 
 static RU: Strings = Strings {
@@ -532,6 +541,9 @@ static RU: Strings = Strings {
     refresh: "Обновить",
     recommendations: "Рекомендации",
     clear_search: "Очистить",
+    appearance: "Внешний вид",
+    sidebar: "Боковая панель",
+    audio_behavior: "Аудио / Поведение",
 };
 
 #[cfg(test)]
@@ -614,6 +626,9 @@ mod tests {
             assert!(!t.refresh.is_empty());
             assert!(!t.recommendations.is_empty());
             assert!(!t.clear_search.is_empty());
+            assert!(!t.appearance.is_empty());
+            assert!(!t.sidebar.is_empty());
+            assert!(!t.audio_behavior.is_empty());
         }
     }
 }

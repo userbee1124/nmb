@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Button, Color32, ColorImage, CursorIcon, FontId, Frame, Label, Layout, Margin,
-    RichText, Rounding, ScrollArea, Sense, Slider, Stroke, TextEdit, TextureHandle, TextureOptions,
+    RichText, Rounding, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions,
 };
 use lofty::prelude::*;
 use walkdir::WalkDir;
@@ -1638,6 +1638,45 @@ impl MusicApp {
 
     /// Переключает вкладку, сохраняя все введённые данные и списки треков.
     /// Сбрасывается только флаг редактирования поля вкладки, с которой ушли.
+    /// Видим ли раздел в левом сайдбаре. Settings всегда доступен.
+    fn sidebar_tab_visible(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Home => self.config.sidebar_show_home,
+            Tab::Library => self.config.sidebar_show_library,
+            Tab::YouTube => self.config.sidebar_show_youtube,
+            Tab::SoundCloud => self.config.sidebar_show_soundcloud,
+            Tab::Queue => self.config.sidebar_show_queue,
+            Tab::Playlists => self.config.sidebar_show_playlists,
+            Tab::History => self.config.sidebar_show_history,
+            Tab::Settings => true,
+        }
+    }
+
+    fn first_visible_sidebar_tab(&self) -> Option<Tab> {
+        [
+            Tab::Home,
+            Tab::Library,
+            Tab::YouTube,
+            Tab::SoundCloud,
+            Tab::Queue,
+            Tab::Playlists,
+            Tab::History,
+            Tab::Settings,
+        ]
+        .into_iter()
+        .find(|&tab| self.sidebar_tab_visible(tab))
+    }
+
+    /// Если активный раздел скрыт — переключаем на первый видимый.
+    fn ensure_active_tab_visible(&mut self) {
+        if self.sidebar_tab_visible(self.player.active_tab) {
+            return;
+        }
+        if let Some(tab) = self.first_visible_sidebar_tab() {
+            self.switch_tab(tab);
+        }
+    }
+
     fn switch_tab(&mut self, tab: Tab) {
         let entering_home = tab == Tab::Home && self.player.active_tab != Tab::Home;
         if self.player.active_tab != tab {
@@ -2552,6 +2591,9 @@ impl MusicApp {
                     Tab::History,
                     Tab::Settings,
                 ] {
+                    if !self.sidebar_tab_visible(tab) {
+                        continue;
+                    }
                     let label = tab.title_for(language);
                     let active = self.player.active_tab == tab;
                     let text_color = if active { theme.text_primary } else { theme.text_muted };
@@ -4519,11 +4561,15 @@ impl MusicApp {
     }
 
     fn settings_tab_ui(&mut self, ui: &mut egui::Ui) {
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.settings_tab_content(ui);
-            });
+        let theme = self.theme.clone();
+        ui.scope(|ui| {
+            theme.apply_sharp(ui);
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.settings_tab_content(ui);
+                });
+        });
     }
 
     fn settings_tab_content(&mut self, ui: &mut egui::Ui) {
@@ -4543,46 +4589,87 @@ impl MusicApp {
         let mut theme_import_input = self.theme_import_input.clone();
         let custom_themes_snapshot = self.config.custom_themes.clone();
 
-        // Переключатель языка: две radio-кнопки, применяется без перезапуска.
+        // --- Sidebar: видимость разделов левого бара ---
+        settings_section_header(ui, &theme, t.sidebar);
+        let mut sidebar_changed = false;
+        {
+            let sidebar_rows = [
+                (Tab::Home.title_for(language), &mut self.config.sidebar_show_home),
+                (Tab::Library.title_for(language), &mut self.config.sidebar_show_library),
+                (Tab::YouTube.title_for(language), &mut self.config.sidebar_show_youtube),
+                (Tab::SoundCloud.title_for(language), &mut self.config.sidebar_show_soundcloud),
+                (Tab::Queue.title_for(language), &mut self.config.sidebar_show_queue),
+                (Tab::Playlists.title_for(language), &mut self.config.sidebar_show_playlists),
+                (Tab::History.title_for(language), &mut self.config.sidebar_show_history),
+            ];
+            for (label, visible_flag) in sidebar_rows {
+                let mut visible = *visible_flag;
+                if settings_checkbox_row(ui, &theme, label, &mut visible) {
+                    *visible_flag = visible;
+                    sidebar_changed = true;
+                }
+            }
+        }
+        if sidebar_changed {
+            self.ensure_active_tab_visible();
+            self.persist_config();
+        }
+
+        // --- Audio / Behavior: настройки плеера ---
+        settings_section_header(ui, &theme, t.audio_behavior);
+        let mut volume = self.player.volume;
+        if settings_slider_row(ui, &theme, t.volume, &mut volume, 0.0, 1.0, 2) {
+            self.set_volume(volume);
+            self.persist_config();
+        }
+        let mut shuffle_enabled = self.player.shuffle;
+        if settings_checkbox_row(ui, &theme, t.shuffle, &mut shuffle_enabled) {
+            self.player.shuffle = shuffle_enabled;
+            self.persist_config();
+        }
+        let mut repeat_enabled = self.player.repeat_one;
+        if settings_checkbox_row(ui, &theme, t.repeat_one, &mut repeat_enabled) {
+            self.player.repeat_one = repeat_enabled;
+            self.persist_config();
+        }
         let mut selected_language = language;
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(t.language)
-                    .size(13.0)
-                    .color(theme.text_muted),
+            ui.add_sized(
+                [260.0, 24.0],
+                Label::new(
+                    RichText::new(t.language)
+                        .size(13.0)
+                        .color(theme.text_primary),
+                )
+                .selectable(false),
             );
-            ui.selectable_value(
-                &mut selected_language,
-                Language::En,
-                t.language_english,
-            );
-            ui.selectable_value(
-                &mut selected_language,
-                Language::Ru,
-                t.language_russian,
-            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.selectable_value(
+                    &mut selected_language,
+                    Language::Ru,
+                    t.language_russian,
+                );
+                ui.selectable_value(
+                    &mut selected_language,
+                    Language::En,
+                    t.language_english,
+                );
+            });
         });
         if selected_language != language {
             new_language = Some(selected_language);
         }
 
         let mut media_keys_enabled = self.config.media_keys_enabled;
-        if ui
-            .checkbox(
-                &mut media_keys_enabled,
-                RichText::new(t.media_keys)
-                    .size(13.0)
-                    .color(theme.text_primary),
-            )
-            .changed()
-        {
+        if settings_checkbox_row(ui, &theme, t.media_keys, &mut media_keys_enabled) {
             self.config.media_keys_enabled = media_keys_enabled;
             self.media_metadata_dirty = true;
             self.media_keys.sync_enabled(media_keys_enabled, ui.ctx());
             self.persist_config();
         }
 
-        ui.add_space(12.0);
+        // --- Appearance: темы и редактор ---
+        settings_section_header(ui, &theme, t.appearance);
         let theme_name = if theme.name() == "Custom" {
             t.custom_theme
         } else {
@@ -4608,7 +4695,7 @@ impl MusicApp {
                         .color(if selected { Color32::WHITE } else { theme.text_primary }),
                 )
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(theme.radius_sm()));
+                .rounding(Rounding::ZERO);
                 if selected {
                     button = button.fill(theme.accent);
                 } else {
@@ -4649,7 +4736,7 @@ impl MusicApp {
                             .color(if selected { Color32::WHITE } else { theme.text_primary }),
                     )
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme.radius_sm()));
+                    .rounding(Rounding::ZERO);
                     if selected {
                         button = button.fill(theme.accent);
                     } else {
@@ -4664,7 +4751,7 @@ impl MusicApp {
                             .color(theme.danger),
                     )
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme.radius_sm()));
+                    .rounding(Rounding::ZERO);
                     if ui.add(delete_button).clicked() {
                         delete_custom_index = Some(index);
                     }
@@ -4687,7 +4774,7 @@ impl MusicApp {
             Frame::none()
                 .fill(theme.surface)
                 .stroke(theme.border_stroke())
-                .rounding(Rounding::same(theme.radius_md()))
+                .rounding(Rounding::ZERO)
                 .inner_margin(Margin::same(14.0))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing =
@@ -4727,99 +4814,76 @@ impl MusicApp {
                             ui.end_row();
                         });
 
+                    let slider_theme = theme.clone();
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.rounding)
-                                .size(13.0)
-                                .color(theme.text_muted),
-                        );
-                        let rounding_changed = ui
-                            .add(Slider::new(&mut theme.rounding, 0.0..=16.0).show_value(true))
-                            .changed();
-                        if rounding_changed {
-                            theme.window_rounding = (theme.rounding + 2.0).clamp(0.0, 24.0);
-                            theme.button_rounding = theme.rounding.clamp(0.0, 20.0);
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.window_rounding)
-                                .size(13.0)
-                                .color(theme.text_muted),
-                        );
-                        let changed_window = ui
-                            .add(
-                                Slider::new(&mut theme.window_rounding, 0.0..=24.0)
-                                    .show_value(true),
-                            )
-                            .changed();
-                        if changed_window {
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.button_rounding)
-                                .size(13.0)
-                                .color(theme.text_muted),
-                        );
-                        let changed_button = ui
-                            .add(
-                                Slider::new(&mut theme.button_rounding, 0.0..=20.0)
-                                    .show_value(true),
-                            )
-                            .changed();
-                        if changed_button {
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.spacing)
-                                .size(13.0)
-                                .color(theme.text_muted),
-                        );
-                        let spacing_changed = ui
-                            .add(Slider::new(&mut theme.spacing, 2.0..=16.0).show_value(true))
-                            .changed();
-                        if spacing_changed {
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.item_spacing)
-                                .size(13.0)
-                                .color(theme.text_muted),
-                        );
-                        let changed_spacing = ui
-                            .add(
-                                Slider::new(&mut theme.item_spacing, 2.0..=16.0)
-                                    .show_value(true),
-                            )
-                            .changed();
-                        if changed_spacing {
-                            changed = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.border_width)
-                                .size(13.0)
-                                .color(theme.text_muted),
-                        );
-                        let changed_border = ui
-                            .add(
-                                Slider::new(&mut theme.border_width, 0.0..=2.0)
-                                    .show_value(true),
-                            )
-                            .changed();
-                        if changed_border {
-                            changed = true;
-                        }
-                    });
+                    if settings_slider_row(
+                        ui,
+                        &slider_theme,
+                        t.rounding,
+                        &mut theme.rounding,
+                        0.0,
+                        16.0,
+                        1,
+                    ) {
+                        theme.window_rounding = (theme.rounding + 2.0).clamp(0.0, 24.0);
+                        theme.button_rounding = theme.rounding.clamp(0.0, 20.0);
+                        changed = true;
+                    }
+                    if settings_slider_row(
+                        ui,
+                        &slider_theme,
+                        t.window_rounding,
+                        &mut theme.window_rounding,
+                        0.0,
+                        24.0,
+                        1,
+                    ) {
+                        changed = true;
+                    }
+                    if settings_slider_row(
+                        ui,
+                        &slider_theme,
+                        t.button_rounding,
+                        &mut theme.button_rounding,
+                        0.0,
+                        20.0,
+                        1,
+                    ) {
+                        changed = true;
+                    }
+                    if settings_slider_row(
+                        ui,
+                        &slider_theme,
+                        t.spacing,
+                        &mut theme.spacing,
+                        2.0,
+                        16.0,
+                        1,
+                    ) {
+                        changed = true;
+                    }
+                    if settings_slider_row(
+                        ui,
+                        &slider_theme,
+                        t.item_spacing,
+                        &mut theme.item_spacing,
+                        2.0,
+                        16.0,
+                        1,
+                    ) {
+                        changed = true;
+                    }
+                    if settings_slider_row(
+                        ui,
+                        &slider_theme,
+                        t.border_width,
+                        &mut theme.border_width,
+                        0.0,
+                        2.0,
+                        1,
+                    ) {
+                        changed = true;
+                    }
                 });
 
             ui.add_space(10.0);
@@ -4837,7 +4901,7 @@ impl MusicApp {
                 )
                 .fill(theme.accent)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(theme.radius_sm()));
+                .rounding(Rounding::ZERO);
                 if ui.add(save_button).clicked() {
                     save_theme_clicked = true;
                 }
@@ -4848,7 +4912,7 @@ impl MusicApp {
                 )
                 .fill(theme.surface)
                 .stroke(theme.border_stroke())
-                .rounding(Rounding::same(theme.radius_sm()));
+                .rounding(Rounding::ZERO);
                 if ui.add(copy_button).clicked() {
                     copy_json_clicked = true;
                 }
@@ -4870,7 +4934,7 @@ impl MusicApp {
             )
             .fill(theme.surface)
             .stroke(theme.border_stroke())
-            .rounding(Rounding::same(theme.radius_sm()));
+            .rounding(Rounding::ZERO);
             if ui.add(import_button).clicked() {
                 import_json_clicked = true;
             }
@@ -4885,7 +4949,7 @@ impl MusicApp {
                         .color(theme.text_muted),
                 )
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(theme.radius_sm())),
+                .rounding(Rounding::ZERO),
             )
             .clicked()
         {
@@ -5018,7 +5082,7 @@ impl MusicApp {
         Frame::none()
             .fill(cache_theme.surface)
             .stroke(cache_theme.border_stroke())
-            .rounding(Rounding::same(cache_theme.radius_md()))
+            .rounding(Rounding::ZERO)
             .inner_margin(Margin::same(14.0))
             .show(ui, |ui| {
                 ui.label(
@@ -5034,7 +5098,7 @@ impl MusicApp {
                 )
                 .fill(cache_theme.danger)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(cache_theme.radius_sm()));
+                .rounding(Rounding::ZERO);
                 if ui.add(clear_button).clicked() {
                     clear_cache_clicked = true;
                 }
@@ -6978,6 +7042,7 @@ fn handle_natural_finish(
 impl eframe::App for MusicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.art_requests_this_frame = 0;
+        self.ensure_active_tab_visible();
         let media_keys_were_enabled = self.media_keys.is_enabled();
         self.media_keys
             .sync_enabled(self.config.media_keys_enabled, ctx);
@@ -7325,6 +7390,84 @@ fn rank_track(track: &Track, query: &str) -> i32 {
         score += 35;
     }
     score
+}
+
+fn settings_section_header(ui: &mut egui::Ui, theme: &Theme, title: &str) {
+    ui.add_space(16.0);
+    ui.add(
+        Label::new(
+            RichText::new(title)
+                .size(15.0)
+                .strong()
+                .color(theme.text_primary),
+        )
+        .selectable(false),
+    );
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(8.0);
+}
+
+fn settings_checkbox_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    value: &mut bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [260.0, 24.0],
+            Label::new(
+                RichText::new(label)
+                    .size(13.0)
+                    .color(theme.text_primary),
+            )
+            .selectable(false),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            changed = ui.checkbox(value, "").changed();
+        });
+    });
+    changed
+}
+
+fn settings_slider_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    decimals: usize,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [260.0, 24.0],
+            Label::new(
+                RichText::new(label)
+                    .size(13.0)
+                    .color(theme.text_muted),
+            )
+            .selectable(false),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_sized(
+                [52.0, 20.0],
+                Label::new(
+                    RichText::new(format!("{:.*}", decimals, *value))
+                        .size(12.5)
+                        .color(theme.text_primary),
+                )
+                .selectable(false),
+            );
+            let (response, value_changed) =
+                thin_scrubber(ui, theme, value, min, max, 200.0, 20.0);
+            changed = value_changed || response.changed();
+        });
+    });
+    changed
 }
 
 /// Минималистичный тонкий слайдер без «бублика» и белой обводки.

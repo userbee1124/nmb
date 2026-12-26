@@ -216,6 +216,7 @@ mod tests {
             }],
             language: crate::i18n::Language::Ru,
             media_keys_enabled: false,
+            ..AppConfig::default()
         };
         save_config_to(&dir, &config).unwrap();
         let loaded = load_config_from(&dir);

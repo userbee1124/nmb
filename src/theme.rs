@@ -436,6 +436,18 @@ impl Theme {
     pub fn apply(&self, ctx: &egui::Context) {
         apply_theme(ctx, self);
     }
+
+    /// Делает виджеты текущего `Ui` острыми (без скруглений) — для строгих экранов вроде Settings.
+    pub fn apply_sharp(&self, ui: &mut egui::Ui) {
+        let visuals = ui.visuals_mut();
+        visuals.window_rounding = egui::Rounding::ZERO;
+        visuals.menu_rounding = egui::Rounding::ZERO;
+        visuals.widgets.noninteractive.rounding = egui::Rounding::ZERO;
+        visuals.widgets.inactive.rounding = egui::Rounding::ZERO;
+        visuals.widgets.hovered.rounding = egui::Rounding::ZERO;
+        visuals.widgets.active.rounding = egui::Rounding::ZERO;
+        visuals.widgets.open.rounding = egui::Rounding::ZERO;
+    }
 }
 
 /// Применяет тему к `egui::Context` мгновенно, обновляя `Visuals` и `Style`.

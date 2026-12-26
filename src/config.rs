@@ -48,6 +48,21 @@ pub struct AppConfig {
     pub language: Language,
     #[serde(default = "default_true")]
     pub media_keys_enabled: bool,
+    /// Видимость разделов левого сайдбара (старые конфиги получают true).
+    #[serde(default = "default_true")]
+    pub sidebar_show_home: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_show_library: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_show_youtube: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_show_soundcloud: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_show_queue: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_show_playlists: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_show_history: bool,
 }
 
 impl Default for AppConfig {
@@ -64,6 +79,13 @@ impl Default for AppConfig {
             custom_themes: Vec::new(),
             language: Language::default(),
             media_keys_enabled: true,
+            sidebar_show_home: true,
+            sidebar_show_library: true,
+            sidebar_show_youtube: true,
+            sidebar_show_soundcloud: true,
+            sidebar_show_queue: true,
+            sidebar_show_playlists: true,
+            sidebar_show_history: true,
         }
     }
 }
@@ -101,5 +123,19 @@ mod tests {
         let disabled: AppConfig =
             serde_json::from_str(r#"{"media_keys_enabled":false}"#).unwrap();
         assert!(!disabled.media_keys_enabled);
+
+        assert!(legacy.sidebar_show_home);
+        assert!(legacy.sidebar_show_library);
+        assert!(legacy.sidebar_show_youtube);
+        assert!(legacy.sidebar_show_soundcloud);
+        assert!(legacy.sidebar_show_queue);
+        assert!(legacy.sidebar_show_playlists);
+        assert!(legacy.sidebar_show_history);
+        let custom: AppConfig =
+            serde_json::from_str(r#"{"sidebar_show_home":false,"sidebar_show_queue":false}"#)
+                .unwrap();
+        assert!(!custom.sidebar_show_home);
+        assert!(!custom.sidebar_show_queue);
+        assert!(custom.sidebar_show_library);
     }
 }
