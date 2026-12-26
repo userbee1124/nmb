@@ -247,6 +247,26 @@ pub struct Strings {
     pub clear_filters: &'static str,
     /// Заголовок недавних запросов.
     pub recent_searches: &'static str,
+    /// Секция настроек «Анимации».
+    pub animations: &'static str,
+    /// Режим анимаций «Вкл».
+    pub animations_on: &'static str,
+    /// Режим анимаций «Уменьшенные».
+    pub animations_reduced: &'static str,
+    /// Режим анимаций «Выкл».
+    pub animations_off: &'static str,
+    /// Скорость анимаций.
+    pub animation_speed: &'static str,
+    /// Кнопка «Лайк».
+    pub like: &'static str,
+    /// Кнопка «Копировать URL».
+    pub copy_url: &'static str,
+    /// Кнопка «Открыть источник».
+    pub open_source: &'static str,
+    /// Плейсхолдер зоны будущего спектр-анализатора.
+    pub spectrum_placeholder: &'static str,
+    /// Подпись «URL скопирован».
+    pub url_copied: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -433,6 +453,16 @@ static EN: Strings = Strings {
     results_count: "{count} results",
     clear_filters: "Clear",
     recent_searches: "Recent searches",
+    animations: "Animations",
+    animations_on: "On",
+    animations_reduced: "Reduced",
+    animations_off: "Off",
+    animation_speed: "Speed",
+    like: "Like",
+    copy_url: "Copy URL",
+    open_source: "Open source",
+    spectrum_placeholder: "Spectrum (soon)",
+    url_copied: "URL copied",
 };
 
 static RU: Strings = Strings {
@@ -615,6 +645,16 @@ static RU: Strings = Strings {
     results_count: "{count} результатов",
     clear_filters: "Сбросить",
     recent_searches: "Недавние запросы",
+    animations: "Анимации",
+    animations_on: "Вкл",
+    animations_reduced: "Уменьшенные",
+    animations_off: "Выкл",
+    animation_speed: "Скорость",
+    like: "В избранное",
+    copy_url: "Копировать URL",
+    open_source: "Открыть источник",
+    spectrum_placeholder: "Спектр (скоро)",
+    url_copied: "URL скопирован",
 };
 
 #[cfg(test)]

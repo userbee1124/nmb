@@ -115,6 +115,10 @@ fn load_config_from(dir: &Path) -> AppConfig {
         }
     }
     config.search_history = search_history;
+    if !config.animation_speed.is_finite() {
+        config.animation_speed = 1.0;
+    }
+    config.animation_speed = config.animation_speed.clamp(0.5, 2.5);
     config.theme.sanitize();
     for theme in &mut config.custom_themes {
         theme.sanitize();

@@ -25,6 +25,20 @@ fn default_max_cache_mb() -> u64 {
         .unwrap_or(DEFAULT_YOUTUBE_CACHE_MAX_MB)
 }
 
+fn default_animation_speed() -> f32 {
+    1.0
+}
+
+/// Режим микро-анимаций интерфейса.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimationsMode {
+    #[default]
+    On,
+    Reduced,
+    Off,
+}
+
 /// Режим передачи cookies для YouTube (значения самих cookies не хранятся).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -80,6 +94,12 @@ pub struct AppConfig {
     /// История последних поисковых запросов (до 20 уникальных).
     #[serde(default)]
     pub search_history: Vec<String>,
+    /// Режим микро-анимаций (старые конфиги получают On).
+    #[serde(default)]
+    pub animations: AnimationsMode,
+    /// Скорость/интенсивность анимаций (0.5..=2.5, 1.0 — обычная).
+    #[serde(default = "default_animation_speed")]
+    pub animation_speed: f32,
 }
 
 impl Default for AppConfig {
@@ -105,6 +125,8 @@ impl Default for AppConfig {
             sidebar_show_playlists: true,
             sidebar_show_history: true,
             search_history: Vec::new(),
+            animations: AnimationsMode::On,
+            animation_speed: default_animation_speed(),
         }
     }
 }
@@ -177,5 +199,12 @@ mod tests {
         let history: AppConfig =
             serde_json::from_str(r#"{"search_history":["daft punk","jazz"]}"#).unwrap();
         assert_eq!(history.search_history, vec!["daft punk", "jazz"]);
+
+        assert_eq!(legacy.animations, AnimationsMode::On);
+        assert!((legacy.animation_speed - 1.0).abs() < f32::EPSILON);
+        let reduced: AppConfig =
+            serde_json::from_str(r#"{"animations":"reduced","animation_speed":1.5}"#).unwrap();
+        assert_eq!(reduced.animations, AnimationsMode::Reduced);
+        assert!((reduced.animation_speed - 1.5).abs() < f32::EPSILON);
     }
 }
