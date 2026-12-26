@@ -3,6 +3,7 @@ mod audio;
 mod cache;
 mod config;
 mod covers;
+mod db;
 mod i18n;
 mod lyrics;
 mod media_keys;

@@ -16,6 +16,7 @@ use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent, Au
 use crate::cache;
 use crate::config::{AppConfig, YoutubeCookiesMode, MAX_SEARCH_HISTORY};
 use crate::covers;
+use crate::db;
 use crate::i18n::{self, Language};
 use crate::lyrics;
 use crate::media_keys::{self, MediaCommand, MediaControlsManager, PlaybackState};
@@ -37,8 +38,8 @@ const MAX_LYRICS_CACHE: usize = 64;
 const MAX_SEARCH_RESULTS: usize = 30;
 /// Максимум записей в LRU-кэше онлайн-результатов поиска.
 const SEARCH_CACHE_LIMIT: usize = 32;
-/// TTL кэша онлайн-результатов поиска.
-const SEARCH_CACHE_TTL: Duration = Duration::from_secs(8 * 60);
+/// TTL кэша онлайн-результатов поиска (fallback без SQLite).
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(12 * 60);
 const SEARCH_SOURCE_SC: u8 = 1;
 const SEARCH_SOURCE_YT: u8 = 2;
 
@@ -317,6 +318,8 @@ pub struct MusicApp {
     had_audio_error: bool,
     /// Последние настройки/пути приложения.
     config: AppConfig,
+    /// SQLite-хранилище (None при ошибке открытия — работаем на JSON-фолбэке).
+    db: Option<db::Database>,
     /// Системные медиа-кнопки / MPRIS.
     media_keys: MediaControlsManager,
     /// Нужно ли принудительно переотправить метаданные в MPRIS.
@@ -494,6 +497,13 @@ impl MusicApp {
         let config = storage::load_config();
         let playlists = storage::load_playlists();
         let history = storage::load_history();
+        let db = match db::Database::open_default() {
+            Ok(db) => Some(db),
+            Err(err) => {
+                eprintln!("[nmb][db] не удалось открыть SQLite, используется fallback: {err}");
+                None
+            }
+        };
 
         let audio = spawn_audio_engine();
         let _ = audio.send(AudioCommand::SetVolume(config.volume));
@@ -595,6 +605,7 @@ impl MusicApp {
             seeking: false,
             had_audio_error: false,
             config,
+            db,
             media_keys: MediaControlsManager::new(),
             media_metadata_dirty: true,
             media_last_track_key: None,
@@ -1203,6 +1214,7 @@ impl MusicApp {
                 covers::remove_cover_for_track(&base, track);
                 self.clear_art_cache();
                 self.refresh_cache_stats();
+                self.update_track_cached_in_db(track, false);
                 if removed {
                     t.status_track_removed_from_cache.to_owned()
                 } else {
@@ -1232,6 +1244,11 @@ impl MusicApp {
             Ok((files, bytes)) => {
                 self.clear_art_cache();
                 self.refresh_cache_stats();
+                if let Some(db) = self.db.as_ref() {
+                    if let Err(err) = db.set_all_online_uncached() {
+                        eprintln!("[nmb][db] ошибка сброса статуса кэша треков: {err}");
+                    }
+                }
                 self.cache_action_status = Some(
                     t.status_cache_cleared
                         .replace("{files}", &files.to_string())
@@ -1450,7 +1467,9 @@ impl MusicApp {
                 }
             }
         }
-        let _ = changed;
+        if changed {
+            self.sync_tracks_to_db(&self.local_tracks);
+        }
     }
 
     /// Отправляет команду Play для текущего трека.
@@ -1922,6 +1941,21 @@ impl MusicApp {
             self.yt_status = Some(t.status_empty_query.to_owned());
             return;
         }
+        let cache_query = normalize_search_query(&query);
+        if let Some(tracks) =
+            self.get_cached_online_search(SEARCH_SOURCE_YT, &cache_query, Instant::now())
+        {
+            self.yt_search_deadline = None;
+            self.yt_search_request_id = self.yt_search_request_id.wrapping_add(1);
+            self.is_searching = false;
+            let count = tracks.len();
+            self.yt_results = tracks;
+            self.yt_status = Some(
+                t.status_found
+                    .replace("{count}", &count.to_string()),
+            );
+            return;
+        }
         self.yt_dlp_available = youtube::is_yt_dlp_available();
         if !self.yt_dlp_available {
             self.yt_status = Some(t.status_ytdlp_missing.to_owned());
@@ -1961,6 +1995,10 @@ impl MusicApp {
             match result {
                 Ok(mut tracks) => {
                     tracks.truncate(MAX_SEARCH_RESULTS);
+                    let query = normalize_search_query(&self.yt_input);
+                    if !query.is_empty() {
+                        self.put_cached_online_search(SEARCH_SOURCE_YT, &query, &tracks);
+                    }
                     let count = tracks.len();
                     self.yt_results = tracks;
                     self.yt_status = Some(
@@ -2001,6 +2039,9 @@ impl MusicApp {
             match result {
                 Ok(path) => {
                     if self.player.current_track == Some(index) {
+                        if let Some(track) = self.player.playlist.get(index).cloned() {
+                            self.update_track_cached_in_db(&track, true);
+                        }
                         self.yt_status =
                             Some(i18n::tr(self.config.language).status_done.to_owned());
                         self.play_local_file(path);
@@ -2021,6 +2062,21 @@ impl MusicApp {
         let query = self.sc_input.trim().to_owned();
         if query.is_empty() {
             self.sc_status = Some(t.status_empty_query.to_owned());
+            return;
+        }
+        let cache_query = normalize_search_query(&query);
+        if let Some(tracks) =
+            self.get_cached_online_search(SEARCH_SOURCE_SC, &cache_query, Instant::now())
+        {
+            self.sc_search_deadline = None;
+            self.sc_search_request_id = self.sc_search_request_id.wrapping_add(1);
+            self.sc_searching = false;
+            let count = tracks.len();
+            self.sc_results = tracks;
+            self.sc_status = Some(
+                t.status_found
+                    .replace("{count}", &count.to_string()),
+            );
             return;
         }
         if !youtube::is_yt_dlp_available() {
@@ -2048,6 +2104,10 @@ impl MusicApp {
             match result {
                 Ok(mut tracks) => {
                     tracks.truncate(MAX_SEARCH_RESULTS);
+                    let query = normalize_search_query(&self.sc_input);
+                    if !query.is_empty() {
+                        self.put_cached_online_search(SEARCH_SOURCE_SC, &query, &tracks);
+                    }
                     let count = tracks.len();
                     self.sc_results = tracks;
                     self.sc_status = Some(
@@ -2072,6 +2132,9 @@ impl MusicApp {
             match result {
                 Ok(path) => {
                     if self.player.current_track == Some(index) {
+                        if let Some(track) = self.player.playlist.get(index).cloned() {
+                            self.update_track_cached_in_db(&track, true);
+                        }
                         self.sc_status =
                             Some(i18n::tr(self.config.language).status_done.to_owned());
                         self.play_local_file(path);
@@ -2403,6 +2466,7 @@ impl MusicApp {
         }
 
         let added = found.len();
+        self.sync_tracks_to_db(&found);
         self.local_tracks.extend(found);
         if added == 0 {
             self.error = Some(
@@ -4022,6 +4086,8 @@ impl MusicApp {
         let submitted = response.lost_focus()
             && ui.input(|input| input.key_pressed(egui::Key::Enter));
         if response.changed() {
+            self.yt_search_request_id = self.yt_search_request_id.wrapping_add(1);
+            self.is_searching = false;
             if self.yt_input.trim().is_empty() {
                 self.yt_search_deadline = None;
             } else {
@@ -4218,6 +4284,8 @@ impl MusicApp {
         let submitted = response.lost_focus()
             && ui.input(|input| input.key_pressed(egui::Key::Enter));
         if response.changed() {
+            self.sc_search_request_id = self.sc_search_request_id.wrapping_add(1);
+            self.sc_searching = false;
             if self.sc_input.trim().is_empty() {
                 self.sc_search_deadline = None;
             } else {
@@ -4595,8 +4663,7 @@ impl MusicApp {
 
         if need_sc && self.home_sc_fetched_for != Some(request_id) {
             if !force_refresh {
-                if let Some(tracks) =
-                    self.search_online_cache.get(SEARCH_SOURCE_SC, &query, now)
+                if let Some(tracks) = self.get_cached_online_search(SEARCH_SOURCE_SC, &query, now)
                 {
                     self.home_sc_results = tracks;
                     self.home_sc_error = None;
@@ -4629,8 +4696,7 @@ impl MusicApp {
 
         if need_yt && self.home_yt_fetched_for != Some(request_id) {
             if !force_refresh {
-                if let Some(tracks) =
-                    self.search_online_cache.get(SEARCH_SOURCE_YT, &query, now)
+                if let Some(tracks) = self.get_cached_online_search(SEARCH_SOURCE_YT, &query, now)
                 {
                     self.home_yt_results = tracks;
                     self.home_yt_error = None;
@@ -4668,10 +4734,66 @@ impl MusicApp {
         self.home_searching = self.home_sc_searching || self.home_yt_searching;
     }
 
+    fn online_source_key(source: u8) -> &'static str {
+        if source == SEARCH_SOURCE_SC {
+            db::SOURCE_SOUNDCLOUD
+        } else {
+            db::SOURCE_YOUTUBE
+        }
+    }
+
+    fn get_cached_online_search(
+        &mut self,
+        source: u8,
+        query: &str,
+        now: Instant,
+    ) -> Option<Vec<Track>> {
+        if let Some(db) = self.db.as_ref() {
+            match db.get_search_cache(Self::online_source_key(source), query, db::unix_now()) {
+                Ok(cached) => return cached,
+                Err(err) => eprintln!("[nmb][db] ошибка чтения кэша поиска: {err}"),
+            }
+        }
+        self.search_online_cache.get(source, query, now)
+    }
+
+    fn put_cached_online_search(&mut self, source: u8, query: &str, tracks: &[Track]) {
+        if let Some(db) = self.db.as_ref() {
+            match db.put_search_cache(
+                Self::online_source_key(source),
+                query,
+                tracks,
+                db::unix_now(),
+            ) {
+                Ok(()) => return,
+                Err(err) => eprintln!("[nmb][db] ошибка записи кэша поиска: {err}"),
+            }
+        }
+        self.search_online_cache
+            .put(source, query, tracks.to_vec(), Instant::now());
+    }
+
+    fn search_history_entries(&self) -> Vec<String> {
+        if let Some(db) = self.db.as_ref() {
+            match db.search_history() {
+                Ok(history) => return history,
+                Err(err) => eprintln!("[nmb][db] ошибка чтения истории поиска: {err}"),
+            }
+        }
+        self.config.search_history.clone()
+    }
+
     fn record_search_history(&mut self, query: &str) {
         let query = query.trim();
         if query.is_empty() {
             return;
+        }
+        if let Some(db) = self.db.as_ref() {
+            if let Err(err) = db.record_search_history(query, db::unix_now()) {
+                eprintln!("[nmb][db] ошибка записи истории поиска: {err}");
+            } else {
+                return;
+            }
         }
         let lower = query.to_lowercase();
         self.config
@@ -4683,16 +4805,57 @@ impl MusicApp {
     }
 
     fn remove_search_history_at(&mut self, index: usize) {
-        if index < self.config.search_history.len() {
-            self.config.search_history.remove(index);
+        let entries = self.search_history_entries();
+        let Some(query) = entries.get(index).cloned() else {
+            return;
+        };
+        if let Some(db) = self.db.as_ref() {
+            if let Err(err) = db.delete_search_history(&query) {
+                eprintln!("[nmb][db] ошибка удаления истории поиска: {err}");
+            } else {
+                return;
+            }
+        }
+        let lower = query.to_lowercase();
+        self.config
+            .search_history
+            .retain(|existing| existing.to_lowercase() != lower);
+        self.persist_config();
+    }
+
+    fn clear_search_history(&mut self) {
+        if let Some(db) = self.db.as_ref() {
+            if let Err(err) = db.clear_search_history() {
+                eprintln!("[nmb][db] ошибка очистки истории поиска: {err}");
+            } else {
+                return;
+            }
+        }
+        if !self.config.search_history.is_empty() {
+            self.config.search_history.clear();
             self.persist_config();
         }
     }
 
-    fn clear_search_history(&mut self) {
-        if !self.config.search_history.is_empty() {
-            self.config.search_history.clear();
-            self.persist_config();
+    fn sync_tracks_to_db(&self, tracks: &[Track]) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if tracks.is_empty() {
+            return;
+        }
+        let cache_dir = self.config.cache_dir();
+        if let Err(err) = db.upsert_tracks(tracks, &cache_dir) {
+            eprintln!("[nmb][db] ошибка обновления индекса треков: {err}");
+        }
+    }
+
+    fn update_track_cached_in_db(&self, track: &Track, cached: bool) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        if let Err(err) = db.set_track_cached(track, cached, db::unix_now()) {
+            eprintln!("[nmb][db] ошибка обновления статуса кэша трека: {err}");
         }
     }
 
@@ -4722,6 +4885,31 @@ impl MusicApp {
     fn ensure_local_search_index(&mut self) {
         let fingerprint = self.local_search_fingerprint();
         if self.local_search_index_fingerprint == Some(fingerprint) {
+            return;
+        }
+        if self.db.is_some() {
+            let mut tracks = Vec::new();
+            let mut seen = HashSet::new();
+            let mut push_track = |track: &Track| {
+                let source_key = match &track.source {
+                    TrackSource::Local(path) => format!("local:{}", path.display()),
+                    TrackSource::YouTube(id) => format!("yt:{id}"),
+                    TrackSource::SoundCloud { id, .. } => format!("sc:{id}"),
+                };
+                if seen.insert(source_key) {
+                    tracks.push(track.clone());
+                }
+            };
+            for track in &self.local_tracks {
+                push_track(track);
+            }
+            for playlist in &self.playlists {
+                for track in &playlist.tracks {
+                    push_track(track);
+                }
+            }
+            self.sync_tracks_to_db(&tracks);
+            self.local_search_index_fingerprint = Some(fingerprint);
             return;
         }
         let mut entries = Vec::new();
@@ -4769,15 +4957,35 @@ impl MusicApp {
             category,
             UnifiedSearchCategory::All | UnifiedSearchCategory::Local
         ) {
-            for entry in &self.local_search_index {
-                let score = score_local_search_entry(entry, query);
-                if score <= 0 {
-                    continue;
+            let mut searched_in_db = false;
+            if let Some(db) = self.db.as_ref() {
+                match db.search_tracks_fts(query, 500) {
+                    Ok(tracks) => {
+                        for (index, track) in tracks.into_iter().enumerate() {
+                            let score = (500_i64 - index as i64).max(1) as i32;
+                            if use_song_dedup
+                                && !seen.insert(soundcloud::track_dedup_key(&track))
+                            {
+                                continue;
+                            }
+                            scored.push((score, track));
+                        }
+                        searched_in_db = true;
+                    }
+                    Err(err) => eprintln!("[nmb][db] ошибка FTS-поиска: {err}"),
                 }
-                if use_song_dedup && !seen.insert(soundcloud::track_dedup_key(&entry.track)) {
-                    continue;
+            }
+            if !searched_in_db {
+                for entry in &self.local_search_index {
+                    let score = score_local_search_entry(entry, query);
+                    if score <= 0 {
+                        continue;
+                    }
+                    if use_song_dedup && !seen.insert(soundcloud::track_dedup_key(&entry.track)) {
+                        continue;
+                    }
+                    scored.push((score, entry.track.clone()));
                 }
-                scored.push((score, entry.track.clone()));
             }
         }
         if matches!(
@@ -4906,12 +5114,7 @@ impl MusicApp {
                     tracks.truncate(MAX_SEARCH_RESULTS);
                     self.home_sc_error = None;
                     if !query.is_empty() {
-                        self.search_online_cache.put(
-                            SEARCH_SOURCE_SC,
-                            &query,
-                            tracks.clone(),
-                            Instant::now(),
-                        );
+                        self.put_cached_online_search(SEARCH_SOURCE_SC, &query, &tracks);
                     }
                     self.home_sc_results = tracks;
                 }
@@ -4933,12 +5136,7 @@ impl MusicApp {
                     tracks.truncate(MAX_SEARCH_RESULTS);
                     self.home_yt_error = None;
                     if !query.is_empty() {
-                        self.search_online_cache.put(
-                            SEARCH_SOURCE_YT,
-                            &query,
-                            tracks.clone(),
-                            Instant::now(),
-                        );
+                        self.put_cached_online_search(SEARCH_SOURCE_YT, &query, &tracks);
                     }
                     self.home_yt_results = tracks;
                 }
@@ -5144,6 +5342,11 @@ impl MusicApp {
 
         let showing_recommendations = self.home_input.trim().is_empty();
         let query = normalize_search_query(&self.home_input);
+        let recent_history = if showing_recommendations {
+            self.search_history_entries()
+        } else {
+            Vec::new()
+        };
         let mut history_selected: Option<String> = None;
         let mut history_removed: Option<usize> = None;
         let mut clear_history_clicked = false;
@@ -5229,10 +5432,10 @@ impl MusicApp {
                     }
                 });
             });
-        } else if !self.config.search_history.is_empty() {
+        } else if !recent_history.is_empty() {
             // Недавние запросы: компактные чипы с удалением и очисткой истории.
             ui.add_space(8.0);
-            let history = self.config.search_history.clone();
+            let history = &recent_history;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add(
