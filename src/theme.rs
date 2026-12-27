@@ -423,10 +423,6 @@ impl Theme {
         self.window_rounding.clamp(0.0, 24.0)
     }
 
-    pub fn radius_pill(&self) -> f32 {
-        999.0
-    }
-
     fn is_light(&self) -> bool {
         let [r, g, b, _] = self.bg_primary.to_srgba_unmultiplied();
         (r as u16 + g as u16 + b as u16) > 380

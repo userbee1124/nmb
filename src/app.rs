@@ -3032,7 +3032,8 @@ impl MusicApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(7.0, 5.0);
-                let side = ui.available_width().clamp(120.0, 280.0);
+                let content_w = (ui.available_width() - 2.0).max(120.0);
+                let side = content_w.clamp(120.0, 280.0);
                 let (cover_rect, _) =
                     ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
                 paint_cover_rect_rounding(
@@ -3051,7 +3052,7 @@ impl MusicApp {
                     &track.title,
                     17.0,
                     theme.text_primary,
-                    ui.available_width(),
+                    content_w,
                     self.player.is_playing,
                     false,
                 );
@@ -3079,99 +3080,137 @@ impl MusicApp {
                     TrackSource::YouTube(_) => t.tab_youtube,
                     TrackSource::SoundCloud { .. } => t.tab_soundcloud,
                 };
-                ui.horizontal(|ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new(source_label)
-                                .size(11.5)
-                                .color(theme.text_muted),
-                        )
-                        .selectable(false),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_w, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
                         ui.add(
                             Label::new(
-                                RichText::new(format_time(track.duration_secs))
+                                RichText::new(source_label)
                                     .size(11.5)
                                     .color(theme.text_muted),
                             )
                             .selectable(false),
                         );
-                    });
-                });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format_time(track.duration_secs))
+                                        .size(11.5)
+                                        .color(theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    },
+                );
 
                 // FFT-спектр (cava-style) из текущего аудиопотока.
                 draw_spectrum_bars(
                     ui,
                     theme,
                     t,
-                    ui.available_width(),
+                    content_w,
                     52.0,
                     &self.spectrum_bars,
                     &self.spectrum_peaks,
                 );
 
-                ui.horizontal(|ui| {
-                    let total = 30.0 + 36.0 + 30.0 + 2.0 * 6.0;
-                    let pad = ((ui.available_width() - total) * 0.5).max(0.0);
-                    ui.add_space(pad);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let prev_hover = hover_anim_for_next(ui, ui.id().with("drawer_prev"), egui::vec2(30.0, 30.0));
-                    if ui
-                        .add_sized(
-                            [30.0, 30.0],
-                            Button::new(RichText::new("⏮").size(15.0).color(theme.text_primary))
-                                .fill(lerp_color(Color32::TRANSPARENT, theme.hover(), prev_hover))
+                let control_size = 36.0_f32;
+                let control_gap = 8.0_f32;
+                let controls_total = control_size * 3.0 + control_gap * 2.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(content_w, 40.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let pad = ((ui.available_width() - controls_total) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        ui.spacing_mut().item_spacing.x = control_gap;
+                        let prev_hover = hover_anim_for_next(
+                            ui,
+                            ui.id().with("drawer_prev"),
+                            egui::vec2(control_size, control_size),
+                        );
+                        if ui
+                            .add_sized(
+                                [control_size, control_size],
+                                Button::new(
+                                    RichText::new("⏮")
+                                        .size(16.0)
+                                        .color(theme.text_primary),
+                                )
+                                .fill(lerp_color(
+                                    theme.surface,
+                                    theme.hover(),
+                                    prev_hover,
+                                ))
                                 .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(theme.radius_sm())),
-                        )
-                        .on_hover_text(t.prev)
-                        .clicked()
-                    {
-                        prev_clicked = true;
-                    }
-                    let play_hover = hover_anim_for_next(ui, ui.id().with("drawer_play"), egui::vec2(36.0, 36.0));
-                    let play_glyph = if self.player.is_playing { "⏸" } else { "▶" };
-                    if ui
-                        .add_sized(
-                            [36.0, 36.0],
-                            Button::new(
-                                RichText::new(play_glyph)
-                                    .size(17.0)
-                                    .color(Color32::WHITE),
                             )
-                            .fill(lerp_color(
-                                theme.accent,
-                                theme.accent_hover,
-                                play_hover * 0.6,
-                            ))
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(theme.radius_sm())),
-                        )
-                        .on_hover_text(t.play_pause_tooltip)
-                        .clicked()
-                    {
-                        play_clicked = true;
-                    }
-                    let next_hover = hover_anim_for_next(ui, ui.id().with("drawer_next"), egui::vec2(30.0, 30.0));
-                    if ui
-                        .add_sized(
-                            [30.0, 30.0],
-                            Button::new(RichText::new("⏭").size(15.0).color(theme.text_primary))
-                                .fill(lerp_color(Color32::TRANSPARENT, theme.hover(), next_hover))
+                            .on_hover_text(t.prev)
+                            .clicked()
+                        {
+                            prev_clicked = true;
+                        }
+                        let play_hover = hover_anim_for_next(
+                            ui,
+                            ui.id().with("drawer_play"),
+                            egui::vec2(control_size, control_size),
+                        );
+                        let play_glyph = if self.player.is_playing { "⏸" } else { "▶" };
+                        if ui
+                            .add_sized(
+                                [control_size, control_size],
+                                Button::new(
+                                    RichText::new(play_glyph)
+                                        .size(17.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(lerp_color(
+                                    theme.accent,
+                                    theme.accent_hover,
+                                    play_hover * 0.6,
+                                ))
                                 .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(theme.radius_sm())),
-                        )
-                        .on_hover_text(t.next)
-                        .clicked()
-                    {
-                        next_clicked = true;
-                    }
-                });
+                            )
+                            .on_hover_text(t.play_pause_tooltip)
+                            .clicked()
+                        {
+                            play_clicked = true;
+                        }
+                        let next_hover = hover_anim_for_next(
+                            ui,
+                            ui.id().with("drawer_next"),
+                            egui::vec2(control_size, control_size),
+                        );
+                        if ui
+                            .add_sized(
+                                [control_size, control_size],
+                                Button::new(
+                                    RichText::new("⏭")
+                                        .size(16.0)
+                                        .color(theme.text_primary),
+                                )
+                                .fill(lerp_color(
+                                    theme.surface,
+                                    theme.hover(),
+                                    next_hover,
+                                ))
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(theme.radius_sm())),
+                            )
+                            .on_hover_text(t.next)
+                            .clicked()
+                        {
+                            next_clicked = true;
+                        }
+                    },
+                );
 
                 let action_gap = 4.0_f32;
                 let action_w =
-                    ((ui.available_width() - action_gap * 2.0) / 3.0).max(40.0);
+                    ((content_w - action_gap * 2.0) / 3.0).max(40.0);
                 let action_h = 28.0_f32;
                 let like_label = if liked {
                     format!("♥ {}", t.like)
@@ -4204,47 +4243,78 @@ impl MusicApp {
         ui.add_space(10.0);
 
         // Управление только Prev / Play-Pause / Next (без Stop и Repeat).
-        ui.horizontal(|ui| {
-            let total = 30.0 + 40.0 + 30.0 + 2.0 * 8.0;
-            let pad = ((ui.available_width() - total) * 0.5).max(0.0);
-            ui.add_space(pad);
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let prev = ui
-                .add_sized(
-                    [30.0, 30.0],
-                    Button::new(RichText::new("⏮").size(15.0).color(theme.text_primary))
+        let control_size = 36.0_f32;
+        let control_gap = 8.0_f32;
+        let controls_total = control_size * 3.0 + control_gap * 2.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 40.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let pad = ((ui.available_width() - controls_total) * 0.5).max(0.0);
+                ui.add_space(pad);
+                ui.spacing_mut().item_spacing.x = control_gap;
+                let prev_hover = hover_anim_for_next(
+                    ui,
+                    ui.id().with("np_prev"),
+                    egui::vec2(control_size, control_size),
+                );
+                let prev = ui
+                    .add_sized(
+                        [control_size, control_size],
+                        Button::new(RichText::new("⏮").size(16.0).color(theme.text_primary))
+                            .fill(lerp_color(theme.surface, theme.hover(), prev_hover))
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm())),
+                    )
+                    .on_hover_text(t.prev);
+                if prev.clicked() {
+                    self.skip(-1);
+                }
+                let play_hover = hover_anim_for_next(
+                    ui,
+                    ui.id().with("np_play"),
+                    egui::vec2(control_size, control_size),
+                );
+                let play_glyph = if self.player.is_playing { "⏸" } else { "▶" };
+                let play = ui
+                    .add_sized(
+                        [control_size, control_size],
+                        Button::new(
+                            RichText::new(play_glyph)
+                                .size(17.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(lerp_color(
+                            theme.accent,
+                            theme.accent_hover,
+                            play_hover * 0.6,
+                        ))
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm())),
-                )
-                .on_hover_text(t.prev);
-            if prev.clicked() {
-                self.skip(-1);
-            }
-            let play_glyph = if self.player.is_playing { "⏸" } else { "▶" };
-            let play = ui
-                .add_sized(
-                    [40.0, 40.0],
-                    Button::new(RichText::new(play_glyph).size(18.0).color(Color32::WHITE))
-                        .fill(theme.accent)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_pill())),
-                )
-                .on_hover_text(t.play_pause_tooltip);
-            if play.clicked() {
-                self.toggle_play();
-            }
-            let next = ui
-                .add_sized(
-                    [30.0, 30.0],
-                    Button::new(RichText::new("⏭").size(15.0).color(theme.text_primary))
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm())),
-                )
-                .on_hover_text(t.next);
-            if next.clicked() {
-                self.skip(1);
-            }
-        });
+                    )
+                    .on_hover_text(t.play_pause_tooltip);
+                if play.clicked() {
+                    self.toggle_play();
+                }
+                let next_hover = hover_anim_for_next(
+                    ui,
+                    ui.id().with("np_next"),
+                    egui::vec2(control_size, control_size),
+                );
+                let next = ui
+                    .add_sized(
+                        [control_size, control_size],
+                        Button::new(RichText::new("⏭").size(16.0).color(theme.text_primary))
+                            .fill(lerp_color(theme.surface, theme.hover(), next_hover))
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm())),
+                    )
+                    .on_hover_text(t.next);
+                if next.clicked() {
+                    self.skip(1);
+                }
+            },
+        );
         ui.add_space(12.0);
 
         // Скреббер позиции.
