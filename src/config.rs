@@ -116,6 +116,9 @@ pub struct AppConfig {
     /// Показывать автоматический плейлист «Cached».
     #[serde(default = "default_true")]
     pub show_cached_playlist: bool,
+    /// Левый сайдбар свёрнут (скрыт полностью).
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for AppConfig {
@@ -146,6 +149,7 @@ impl Default for AppConfig {
             ui_scale: default_ui_scale(),
             show_liked_playlist: true,
             show_cached_playlist: true,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -236,5 +240,9 @@ mod tests {
         .unwrap();
         assert!(!hidden.show_liked_playlist);
         assert!(!hidden.show_cached_playlist);
+        assert!(!legacy.sidebar_collapsed);
+        let collapsed: AppConfig =
+            serde_json::from_str(r#"{"sidebar_collapsed":true}"#).unwrap();
+        assert!(collapsed.sidebar_collapsed);
     }
 }

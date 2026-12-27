@@ -12,7 +12,10 @@ use eframe::egui::{
 use lofty::prelude::*;
 use walkdir::WalkDir;
 
-use crate::audio::{spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent, AudioStatus};
+use crate::audio::{
+    spawn_audio_engine, AudioCommand, AudioEngine, AudioEvent, AudioStatus, SpectrumData,
+    SPECTRUM_BARS,
+};
 use crate::cache;
 use crate::config::{
     AnimationsMode, AppConfig, YoutubeCookiesMode, MAX_SEARCH_HISTORY, UI_SCALE_OPTIONS,
@@ -449,6 +452,12 @@ pub struct MusicApp {
     audio: AudioEngine,
     /// Актуальная позиция/статус аудио-потока (для прогресса без спама событий).
     audio_status: Arc<AudioStatus>,
+    /// Снимок FFT-полос спектра из фонового анализатора.
+    spectrum_data: Arc<SpectrumData>,
+    spectrum_targets: Vec<f32>,
+    spectrum_bars: Vec<f32>,
+    spectrum_peaks: Vec<f32>,
+    spectrum_last_tick: Instant,
     /// Последняя ошибка аудио/сканирования для отображения в баннере.
     error: Option<String>,
     /// Есть ли активный поток в аудио-движке для текущего трека.
@@ -679,6 +688,7 @@ impl MusicApp {
         let audio = spawn_audio_engine();
         let _ = audio.send(AudioCommand::SetVolume(config.volume));
         let audio_status = audio.status();
+        let spectrum_data = audio.spectrum();
         let playback_shared = Arc::new(Mutex::new(PlaybackShared::default()));
         let (auto_advance_tx, auto_advance_rx) = mpsc::channel();
         spawn_playback_watcher(
@@ -748,6 +758,11 @@ impl MusicApp {
             theme,
             audio,
             audio_status,
+            spectrum_data,
+            spectrum_targets: vec![0.0; SPECTRUM_BARS],
+            spectrum_bars: vec![0.0; SPECTRUM_BARS],
+            spectrum_peaks: vec![0.0; SPECTRUM_BARS],
+            spectrum_last_tick: Instant::now(),
             player,
             muted_volume,
             debug_perf,
@@ -925,6 +940,94 @@ impl MusicApp {
             let _ = self.audio.send(AudioCommand::Seek(position));
         }
         self.media_keys.request_position_refresh();
+    }
+
+    /// Обновляет сглаженные полосы спектра и пики с учётом настроек анимаций.
+    fn tick_spectrum(&mut self, ctx: &egui::Context) {
+        self.spectrum_data.read_into(&mut self.spectrum_targets);
+        let playing = self.player.is_playing;
+        if !playing {
+            self.spectrum_targets.fill(0.0);
+        }
+        let settings = ui_anim_settings(ctx);
+        if settings.mode == AnimationsMode::Off {
+            for index in 0..SPECTRUM_BARS {
+                let value = self
+                    .spectrum_targets
+                    .get(index)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                if let Some(slot) = self.spectrum_bars.get_mut(index) {
+                    *slot = value;
+                }
+                if let Some(peak) = self.spectrum_peaks.get_mut(index) {
+                    *peak = value;
+                }
+            }
+        } else {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(self.spectrum_last_tick)
+                .as_secs_f32()
+                .clamp(0.001, 0.2);
+            self.spectrum_last_tick = now;
+            let mode_boost = if settings.mode == AnimationsMode::Reduced {
+                1.4
+            } else {
+                1.0
+            };
+            let speed = (settings.speed * mode_boost).max(0.1);
+            let attack = 1.0 - (-dt / (0.045 / speed)).exp();
+            let release = 1.0 - (-dt / (0.16 / speed)).exp();
+            let peak_drop = dt * 0.55 * speed;
+            for index in 0..SPECTRUM_BARS {
+                let target = self
+                    .spectrum_targets
+                    .get(index)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                let current = self.spectrum_bars.get(index).copied().unwrap_or(0.0);
+                let next = if target > current {
+                    current + (target - current) * attack
+                } else {
+                    current + (target - current) * release
+                };
+                let next = if next < 0.002 {
+                    0.0
+                } else {
+                    next.clamp(0.0, 1.0)
+                };
+                if let Some(slot) = self.spectrum_bars.get_mut(index) {
+                    *slot = next;
+                }
+                let peak = self.spectrum_peaks.get(index).copied().unwrap_or(0.0);
+                let next_peak = if next >= peak {
+                    next
+                } else {
+                    (peak - peak_drop).max(next)
+                };
+                if let Some(slot) = self.spectrum_peaks.get_mut(index) {
+                    *slot = if next_peak < 0.002 {
+                        0.0
+                    } else {
+                        next_peak.clamp(0.0, 1.0)
+                    };
+                }
+            }
+        }
+
+        let visible = self.now_playing_open
+            || (self.right_panel_open && self.right_panel_tab == RightPanelTab::NowPlaying);
+        if visible {
+            let decaying = !animations_off(ctx)
+                && (self.spectrum_bars.iter().any(|value| *value > 0.001)
+                    || self.spectrum_peaks.iter().any(|value| *value > 0.001));
+            if playing || decaying {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+        }
     }
 
     /// Размер обложки текущего экрана: полноразмерная для Now Playing / правого drawer,
@@ -1226,6 +1329,15 @@ impl MusicApp {
         }) {
             self.right_panel_open = !self.right_panel_open;
             self.right_panel_notice = None;
+        }
+        let toggle_sidebar = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::B)
+                || input.consume_key(egui::Modifiers::CTRL, egui::Key::B)
+        });
+        if toggle_sidebar {
+            self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+            self.persist_config();
+            ctx.request_repaint();
         }
         let focus_search = ctx.input_mut(|input| {
             input.consume_key(egui::Modifiers::NONE, egui::Key::Slash)
@@ -3030,8 +3142,16 @@ impl MusicApp {
                     });
                 });
 
-                // Зарезервированная зона под будущий спектр-анализатор.
-                draw_spectrum_placeholder(ui, theme, t, ui.available_width(), 52.0);
+                // FFT-спектр (cava-style) из текущего аудиопотока.
+                draw_spectrum_bars(
+                    ui,
+                    theme,
+                    t,
+                    ui.available_width(),
+                    52.0,
+                    &self.spectrum_bars,
+                    &self.spectrum_peaks,
+                );
 
                 ui.horizontal(|ui| {
                     let total = 30.0 + 36.0 + 30.0 + 2.0 * 6.0;
@@ -4090,16 +4210,55 @@ impl MusicApp {
                     return;
                 }
                 let tab = self.player.active_tab;
-
-                ui.add(
-                    Label::new(
-                        RichText::new(tab.title_for(language))
-                            .size(20.0)
-                            .strong()
-                            .color(theme.text_primary),
+                let mut sidebar_toggle_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let collapsed = self.config.sidebar_collapsed;
+                    let toggle_id = ui.id().with("sidebar_toggle");
+                    let hover_t = hover_anim_for_next(
+                        ui,
+                        toggle_id.with("hover"),
+                        egui::vec2(24.0, 24.0),
+                    );
+                    let expanded_t = anim_bool(ui.ctx(), toggle_id.with("expanded"), !collapsed);
+                    let fill = lerp_color(
+                        lerp_color(theme.surface, theme.hover(), hover_t * 0.6),
+                        theme.active(),
+                        expanded_t * 0.85,
+                    );
+                    let icon_color =
+                        lerp_color(theme.text_muted, theme.text_primary, expanded_t);
+                    let toggle = Button::new(
+                        RichText::new("☰").size(14.0).color(icon_color),
                     )
-                    .selectable(false),
-                );
+                    .fill(fill)
+                    .stroke(theme.border_stroke())
+                    .rounding(Rounding::same(theme.radius_sm()));
+                    if ui
+                        .add_sized([24.0, 24.0], toggle)
+                        .on_hover_text(if collapsed {
+                            t.expand_sidebar
+                        } else {
+                            t.collapse_sidebar
+                        })
+                        .clicked()
+                    {
+                        sidebar_toggle_clicked = true;
+                    }
+                    ui.add(
+                        Label::new(
+                            RichText::new(tab.title_for(language))
+                                .size(20.0)
+                                .strong()
+                                .color(theme.text_primary),
+                        )
+                        .selectable(false),
+                    );
+                });
+                if sidebar_toggle_clicked {
+                    self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+                    self.persist_config();
+                }
                 ui.add_space(2.0);
                 if theme.border_width > 0.0 {
                     let rect = ui.available_rect_before_wrap();
@@ -4421,7 +4580,15 @@ impl MusicApp {
         let spectrum_pad = ((ui.available_width() - spectrum_w) * 0.5).max(0.0);
         ui.horizontal(|ui| {
             ui.add_space(spectrum_pad);
-            draw_spectrum_placeholder(ui, theme, t, spectrum_w, 64.0);
+            draw_spectrum_bars(
+                ui,
+                theme,
+                t,
+                spectrum_w,
+                64.0,
+                &self.spectrum_bars,
+                &self.spectrum_peaks,
+            );
         });
         ui.add_space(10.0);
 
@@ -7102,6 +7269,7 @@ impl MusicApp {
                 (Tab::Queue.title_for(language), &mut self.config.sidebar_show_queue),
                 (Tab::Playlists.title_for(language), &mut self.config.sidebar_show_playlists),
                 (Tab::History.title_for(language), &mut self.config.sidebar_show_history),
+                (t.collapse_sidebar, &mut self.config.sidebar_collapsed),
             ];
             for (label, visible_flag) in sidebar_rows {
                 let mut visible = *visible_flag;
@@ -10423,6 +10591,7 @@ impl eframe::App for MusicApp {
         let current = self.current_track().cloned();
         self.ensure_cover_loading(current.as_ref());
         self.drain_cover_events(ctx);
+        self.tick_spectrum(ctx);
 
         // Единый источник правды для режимов: Now Playing — полноэкранный
         // оверлей без нижнего бара; иначе обычный UI + (опционально) Artist View.
@@ -10430,7 +10599,9 @@ impl eframe::App for MusicApp {
             self.now_playing_overlay(ctx);
         } else {
             self.bottom_player(ctx);
-            self.sidebar(ctx);
+            if !self.config.sidebar_collapsed {
+                self.sidebar(ctx);
+            }
             self.right_panel(ctx);
             self.central(ctx);
             self.playlist_add_dialog(ctx);
@@ -10827,35 +10998,66 @@ fn track_is_available_offline(cache_dir: &Path, track: &Track) -> bool {
 }
 
 /// Зарезервированная зона под будущий спектр-анализатор.
-fn draw_spectrum_placeholder(
+#[allow(clippy::too_many_arguments)]
+fn draw_spectrum_bars(
     ui: &mut egui::Ui,
     theme: &Theme,
     t: &i18n::Strings,
     width: f32,
     height: f32,
+    bars: &[f32],
+    peaks: &[f32],
 ) {
-    let (rect, _) = ui.allocate_exact_size(
+    let (rect, response) = ui.allocate_exact_size(
         egui::vec2(width.max(60.0), height.max(24.0)),
         Sense::hover(),
     );
+    let _ = response.on_hover_text(t.spectrum_placeholder);
     let rounding = Rounding::same(theme.radius_md());
-    ui.painter().rect_filled(rect, rounding, theme.surface);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, rounding, theme.surface);
     if theme.border_width > 0.0 {
-        ui.painter()
-            .rect_stroke(rect, rounding, theme.border_stroke());
+        painter.rect_stroke(rect, rounding, theme.border_stroke());
     }
-    ui.painter().hline(
-        rect.x_range().shrink(8.0),
-        rect.center().y + 0.5,
+
+    let inner = rect.shrink2(egui::vec2(4.0, 4.0));
+    if inner.width() <= 2.0 || inner.height() <= 2.0 {
+        return;
+    }
+    painter.hline(
+        inner.x_range(),
+        inner.bottom() - 0.5,
         Stroke::new(1.0_f32, theme.track()),
     );
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        t.spectrum_placeholder,
-        FontId::proportional(11.0),
-        theme.text_muted,
-    );
+
+    let count = bars.len().min(SPECTRUM_BARS).max(1);
+    let gap = if inner.width() >= 220.0 { 2.0 } else { 1.0 };
+    let bar_w =
+        ((inner.width() - gap * (count.saturating_sub(1)) as f32) / count as f32).max(1.0);
+    let bar_rounding = Rounding::same(theme.radius_sm());
+    for index in 0..count {
+        let value = bars.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let x = inner.left() + index as f32 * (bar_w + gap);
+        let bar_h = inner.height() * value;
+        if bar_h > 0.5 {
+            let bar_rect = egui::Rect::from_min_max(
+                egui::pos2(x, inner.bottom() - bar_h),
+                egui::pos2(x + bar_w, inner.bottom()),
+            );
+            let color = lerp_color(theme.track(), theme.accent, 0.45 + 0.55 * value);
+            painter.rect_filled(bar_rect, bar_rounding, color);
+        }
+        let peak = peaks.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        if peak > 0.01 {
+            let peak_y = (inner.bottom() - inner.height() * peak)
+                .clamp(inner.top(), inner.bottom());
+            painter.hline(
+                x..=(x + bar_w),
+                peak_y,
+                Stroke::new(1.5_f32, theme.accent_hover),
+            );
+        }
+    }
 }
 
 /// Компактный баннер ошибки конкретного онлайн-источника в результатах поиска.

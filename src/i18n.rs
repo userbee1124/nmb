@@ -281,6 +281,10 @@ pub struct Strings {
     pub show_cached_playlist: &'static str,
     /// Пункт «Скрыть» для системного плейлиста.
     pub hide: &'static str,
+    /// Кнопка/настройка скрытия левого сайдбара.
+    pub collapse_sidebar: &'static str,
+    /// Кнопка показа левого сайдбара.
+    pub expand_sidebar: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -475,7 +479,7 @@ static EN: Strings = Strings {
     like: "Like",
     copy_url: "Copy URL",
     open_source: "Open source",
-    spectrum_placeholder: "Spectrum (soon)",
+    spectrum_placeholder: "Spectrum",
     url_copied: "URL copied",
     ui_scale: "UI scale",
     expand: "Expand",
@@ -484,6 +488,8 @@ static EN: Strings = Strings {
     show_liked_playlist: "Show \"Liked\" playlist",
     show_cached_playlist: "Show \"Cached\" playlist",
     hide: "Hide",
+    collapse_sidebar: "Hide sidebar",
+    expand_sidebar: "Show sidebar",
 };
 
 static RU: Strings = Strings {
@@ -674,7 +680,7 @@ static RU: Strings = Strings {
     like: "В избранное",
     copy_url: "Копировать URL",
     open_source: "Открыть источник",
-    spectrum_placeholder: "Спектр (скоро)",
+    spectrum_placeholder: "Спектр",
     url_copied: "URL скопирован",
     ui_scale: "Масштаб интерфейса",
     expand: "Развернуть",
@@ -683,6 +689,8 @@ static RU: Strings = Strings {
     show_liked_playlist: "Показывать «Избранное»",
     show_cached_playlist: "Показывать «Кэш»",
     hide: "Скрыть",
+    collapse_sidebar: "Скрыть сайдбар",
+    expand_sidebar: "Показать сайдбар",
 };
 
 #[cfg(test)]
