@@ -12,7 +12,7 @@ pub const COVER_THUMB_SIZE: u32 = 128;
 pub const PLAYLIST_COVER_SIZE: u32 = 160;
 
 /// Полноразмерная обложка для экрана Now Playing и страницы артиста.
-pub const COVER_FULL_SIZE: u32 = 512;
+pub const COVER_FULL_SIZE: u32 = 768;
 
 /// Извлекает первую картинку из тегов локального файла через lofty.
 /// Вызывается лениво и только в фоновом потоке при запуске трека.
@@ -64,25 +64,37 @@ fn cover_cache_id(track: &Track) -> Option<String> {
     }
 }
 
+fn cover_url_candidates(track: &Track, size: u32) -> Vec<String> {
+    let Some(raw) = track.cover_url.as_deref().map(str::trim) else {
+        return Vec::new();
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if matches!(track.source, TrackSource::Local(_)) {
+        return vec![raw.to_owned()];
+    }
+    let full = size > PLAYLIST_COVER_SIZE;
+    match &track.source {
+        TrackSource::SoundCloud { .. } => {
+            let preferred = crate::soundcloud::cover_url_for_size(raw, full);
+            if preferred == raw {
+                vec![raw.to_owned()]
+            } else {
+                vec![preferred, raw.to_owned()]
+            }
+        }
+        TrackSource::YouTube(_) => crate::youtube::cover_url_candidates(raw, full),
+        TrackSource::Local(_) => vec![raw.to_owned()],
+    }
+}
+
 /// Итоговый URL обложки с учётом запрошенного размера.
 /// Для списков SoundCloud/YouTube отдаётся компактное превью,
 /// для крупных обложек — более качественный вариант.
+#[cfg(test)]
 pub fn effective_cover_url(track: &Track, size: u32) -> Option<String> {
-    let raw = track.cover_url.as_deref()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if matches!(track.source, TrackSource::Local(_)) {
-        return Some(raw.to_owned());
-    }
-    let full = size > PLAYLIST_COVER_SIZE;
-    Some(match &track.source {
-        TrackSource::SoundCloud { .. } => {
-            crate::soundcloud::cover_url_for_size(raw, full)
-        }
-        TrackSource::YouTube(_) => crate::youtube::cover_url_for_size(raw, full),
-        TrackSource::Local(_) => raw.to_owned(),
-    })
+    cover_url_candidates(track, size).into_iter().next()
 }
 
 /// Путь к файлу обложки на диске с учётом размера: компактные превью и
@@ -175,7 +187,6 @@ fn load_cover_bytes_for_size(cache_dir: &Path, track: &Track, size: u32) -> Opti
     match &track.source {
         TrackSource::Local(path) => load_local_cover(path),
         TrackSource::YouTube(_) | TrackSource::SoundCloud { .. } => {
-            let url = effective_cover_url(track, size)?;
             let cache_path = cover_cache_path_for_size(cache_dir, track, size)?;
             if let Ok(metadata) = std::fs::metadata(&cache_path) {
                 if metadata.is_file() && metadata.len() > 0 {
@@ -187,11 +198,15 @@ fn load_cover_bytes_for_size(cache_dir: &Path, track: &Track, size: u32) -> Opti
                 }
             }
 
-            let bytes = fetch_url_bytes(&url)?;
-            if let Err(err) = save_cache_file(&cache_path, &bytes) {
-                eprintln!("[covers] {err}");
+            for url in cover_url_candidates(track, size) {
+                if let Some(bytes) = fetch_url_bytes(&url) {
+                    if let Err(err) = save_cache_file(&cache_path, &bytes) {
+                        eprintln!("[covers] {err}");
+                    }
+                    return Some(bytes);
+                }
             }
-            Some(bytes)
+            None
         }
     }
 }
@@ -358,6 +373,6 @@ mod tests {
         let thumb = effective_cover_url(&yt, COVER_THUMB_SIZE).unwrap();
         assert!(thumb.ends_with("mqdefault.jpg"), "thumb url: {thumb}");
         let full = effective_cover_url(&yt, COVER_FULL_SIZE).unwrap();
-        assert!(full.ends_with("hqdefault.jpg"), "full url: {full}");
+        assert!(full.ends_with("maxresdefault.jpg"), "full url: {full}");
     }
 }

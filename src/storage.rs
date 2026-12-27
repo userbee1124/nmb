@@ -55,6 +55,10 @@ fn history_path_in(dir: &Path) -> PathBuf {
     dir.join("history.json")
 }
 
+fn liked_path_in(dir: &Path) -> PathBuf {
+    dir.join("liked.json")
+}
+
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
@@ -195,6 +199,22 @@ pub fn load_history() -> Vec<Track> {
 
 pub fn save_history(history: &[Track]) -> Result<(), String> {
     save_history_to(&config_dir(), history)
+}
+
+fn load_liked_from(dir: &Path) -> Vec<Track> {
+    read_json(&liked_path_in(dir)).unwrap_or_default()
+}
+
+fn save_liked_to(dir: &Path, tracks: &[Track]) -> Result<(), String> {
+    write_json_atomic(&liked_path_in(dir), tracks)
+}
+
+pub fn load_liked() -> Vec<Track> {
+    load_liked_from(&config_dir())
+}
+
+pub fn save_liked(tracks: &[Track]) -> Result<(), String> {
+    save_liked_to(&config_dir(), tracks)
 }
 
 #[cfg(test)]

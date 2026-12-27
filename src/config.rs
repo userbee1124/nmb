@@ -110,6 +110,12 @@ pub struct AppConfig {
     /// Масштаб интерфейса (zoom factor egui, 1.0 — базовый).
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Показывать автоматический плейлист «Liked».
+    #[serde(default = "default_true")]
+    pub show_liked_playlist: bool,
+    /// Показывать автоматический плейлист «Cached».
+    #[serde(default = "default_true")]
+    pub show_cached_playlist: bool,
 }
 
 impl Default for AppConfig {
@@ -138,6 +144,8 @@ impl Default for AppConfig {
             animations: AnimationsMode::On,
             animation_speed: default_animation_speed(),
             ui_scale: default_ui_scale(),
+            show_liked_playlist: true,
+            show_cached_playlist: true,
         }
     }
 }
@@ -220,5 +228,13 @@ mod tests {
         assert!((reduced.animation_speed - 1.5).abs() < f32::EPSILON);
         let scaled: AppConfig = serde_json::from_str(r#"{"ui_scale":1.25}"#).unwrap();
         assert!((scaled.ui_scale - 1.25).abs() < f32::EPSILON);
+        assert!(legacy.show_liked_playlist);
+        assert!(legacy.show_cached_playlist);
+        let hidden: AppConfig = serde_json::from_str(
+            r#"{"show_liked_playlist":false,"show_cached_playlist":false}"#,
+        )
+        .unwrap();
+        assert!(!hidden.show_liked_playlist);
+        assert!(!hidden.show_cached_playlist);
     }
 }

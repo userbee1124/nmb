@@ -1106,23 +1106,50 @@ mod tests {
     }
 }
 
-/// Для списков берём компактное превью YouTube `mqdefault.jpg` (320x180)
-/// вместо оригинала; для крупной обложки сохраняем исходный URL.
-pub fn cover_url_for_size(url: &str, full: bool) -> String {
+/// Кандидаты URL обложки YouTube: для крупной карточки сначала maxresdefault,
+/// затем sddefault/hqdefault/mqdefault; для списков — компактное превью.
+pub fn cover_url_candidates(url: &str, full: bool) -> Vec<String> {
     let url = url.trim();
-    if url.is_empty() || full {
-        return url.to_owned();
+    if url.is_empty() {
+        return Vec::new();
     }
     let (base, _) = url.split_once('?').unwrap_or((url, ""));
     let lower = base.to_ascii_lowercase();
     if !(lower.contains("ytimg.com") || lower.contains("youtube.com")) {
-        return url.to_owned();
+        return vec![url.to_owned()];
     }
     if !(lower.contains("/vi/") || lower.contains("/vi_webp/") || lower.contains("/an_/")) {
-        return url.to_owned();
+        return vec![url.to_owned()];
     }
     let Some(slash) = base.rfind('/') else {
-        return url.to_owned();
+        return vec![url.to_owned()];
     };
-    format!("{}mqdefault.jpg", &base[..slash + 1])
+    let prefix = &base[..slash + 1];
+    let names: &[&str] = if full {
+        &[
+            "maxresdefault.jpg",
+            "sddefault.jpg",
+            "hqdefault.jpg",
+            "mqdefault.jpg",
+        ]
+    } else {
+        &["mqdefault.jpg", "hqdefault.jpg", "default.jpg"]
+    };
+    let mut candidates: Vec<String> = names
+        .iter()
+        .map(|name| format!("{prefix}{name}"))
+        .collect();
+    if !candidates.iter().any(|candidate| candidate == url) {
+        candidates.push(url.to_owned());
+    }
+    candidates
+}
+
+/// Для списков берём компактное превью YouTube `mqdefault.jpg` (320x180),
+/// для крупной обложки — лучший доступный хайрез-вариант.
+pub fn cover_url_for_size(url: &str, full: bool) -> String {
+    cover_url_candidates(url, full)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| url.trim().to_owned())
 }

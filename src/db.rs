@@ -230,6 +230,45 @@ impl Database {
         Ok(tracks)
     }
 
+    /// Возвращает онлайн-треки, которые сейчас лежат в локальном аудиокэше.
+    pub fn cached_tracks(&self) -> Result<Vec<Track>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT source, title, artist, album, duration_secs,
+                        path_or_url, cover_url
+                 FROM tracks
+                 WHERE is_cached = 1 AND source != 'local'
+                 ORDER BY updated_at DESC, title COLLATE NOCASE",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let source: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let artist: String = row.get(2)?;
+                let album: String = row.get(3)?;
+                let duration_secs: i64 = row.get(4)?;
+                let path_or_url: String = row.get(5)?;
+                let cover_url: Option<String> = row.get(6)?;
+                Ok(decode_track(
+                    &source,
+                    title,
+                    artist,
+                    album,
+                    duration_secs,
+                    path_or_url,
+                    cover_url,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            tracks.push(row.map_err(db_err)?);
+        }
+        Ok(tracks)
+    }
+
     pub fn upsert_track(&self, track: &Track, is_cached: bool, now: i64) -> Result<(), String> {
         upsert_track_conn(&self.conn, track, is_cached, now).map_err(db_err)
     }
@@ -661,6 +700,50 @@ mod tests {
             .get_search_cache(SOURCE_SOUNDCLOUD, "daft punk", 2000)
             .unwrap();
         assert!(cached.is_none());
+    }
+
+    #[test]
+    fn cached_tracks_exclude_local_library() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_track(
+            &track(
+                "Local",
+                "Artist",
+                "",
+                TrackSource::Local(PathBuf::from("/music/local.mp3")),
+            ),
+            true,
+            10,
+        )
+        .unwrap();
+        db.upsert_track(
+            &track(
+                "Cached SC",
+                "Artist",
+                "",
+                TrackSource::SoundCloud {
+                    id: "sc1".to_owned(),
+                    url: "https://soundcloud.com/a/b".to_owned(),
+                },
+            ),
+            true,
+            10,
+        )
+        .unwrap();
+        db.upsert_track(
+            &track(
+                "Uncached YT",
+                "Artist",
+                "",
+                TrackSource::YouTube("yt1".to_owned()),
+            ),
+            false,
+            10,
+        )
+        .unwrap();
+        let cached = db.cached_tracks().unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].title, "Cached SC");
     }
 
     #[test]

@@ -271,6 +271,16 @@ pub struct Strings {
     pub ui_scale: &'static str,
     /// Кнопка разворачивания Now Playing.
     pub expand: &'static str,
+    /// Системный плейлист «Liked».
+    pub liked_playlist: &'static str,
+    /// Системный плейлист «Cached».
+    pub cached_playlist: &'static str,
+    /// Настройка видимости плейлиста «Liked».
+    pub show_liked_playlist: &'static str,
+    /// Настройка видимости плейлиста «Cached».
+    pub show_cached_playlist: &'static str,
+    /// Пункт «Скрыть» для системного плейлиста.
+    pub hide: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -469,6 +479,11 @@ static EN: Strings = Strings {
     url_copied: "URL copied",
     ui_scale: "UI scale",
     expand: "Expand",
+    liked_playlist: "Liked",
+    cached_playlist: "Cached",
+    show_liked_playlist: "Show \"Liked\" playlist",
+    show_cached_playlist: "Show \"Cached\" playlist",
+    hide: "Hide",
 };
 
 static RU: Strings = Strings {
@@ -663,6 +678,11 @@ static RU: Strings = Strings {
     url_copied: "URL скопирован",
     ui_scale: "Масштаб интерфейса",
     expand: "Развернуть",
+    liked_playlist: "Избранное",
+    cached_playlist: "Кэш",
+    show_liked_playlist: "Показывать «Избранное»",
+    show_cached_playlist: "Показывать «Кэш»",
+    hide: "Скрыть",
 };
 
 #[cfg(test)]

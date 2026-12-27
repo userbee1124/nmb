@@ -147,6 +147,64 @@ enum RightPanelTab {
     Queue,
 }
 
+const SYSTEM_LIKED_PLAYLIST_ID: &str = "system:liked";
+const SYSTEM_CACHED_PLAYLIST_ID: &str = "system:cached";
+
+#[derive(Clone, Copy)]
+enum PlaylistGridItem {
+    System(SystemPlaylist),
+    User(usize),
+}
+
+/// Виртуальный автоматический плейлист.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemPlaylist {
+    Liked,
+    Cached,
+}
+
+impl SystemPlaylist {
+    fn all() -> [Self; 2] {
+        [Self::Liked, Self::Cached]
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Liked => SYSTEM_LIKED_PLAYLIST_ID,
+            Self::Cached => SYSTEM_CACHED_PLAYLIST_ID,
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            SYSTEM_LIKED_PLAYLIST_ID => Some(Self::Liked),
+            SYSTEM_CACHED_PLAYLIST_ID => Some(Self::Cached),
+            _ => None,
+        }
+    }
+
+    fn title(self, t: &i18n::Strings) -> &'static str {
+        match self {
+            Self::Liked => t.liked_playlist,
+            Self::Cached => t.cached_playlist,
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Liked => "♥",
+            Self::Cached => "⇩",
+        }
+    }
+
+    fn visible(self, config: &AppConfig) -> bool {
+        match self {
+            Self::Liked => config.show_liked_playlist,
+            Self::Cached => config.show_cached_playlist,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct UiAnimSettings {
     mode: AnimationsMode,
@@ -466,8 +524,8 @@ pub struct MusicApp {
     right_panel_open: bool,
     /// Активная вкладка правой панели.
     right_panel_tab: RightPanelTab,
-    /// Локальные «лайки» текущей сессии (быстрое действие в панели).
-    liked_tracks: HashSet<String>,
+    /// Лайкнутые треки (хранятся в liked.json, питают плейлист «Liked»).
+    liked_tracks: Vec<Track>,
     /// Короткий статус действий правой панели (например, URL скопирован).
     right_panel_notice: Option<String>,
     /// Статус операции с артистом онлайн.
@@ -738,7 +796,7 @@ impl MusicApp {
             now_playing_open: false,
             right_panel_open: false,
             right_panel_tab: RightPanelTab::NowPlaying,
-            liked_tracks: HashSet::new(),
+            liked_tracks: storage::load_liked(),
             right_panel_notice: None,
             artist_status: None,
             artist_source_filter: ArtistSourceFilter::All,
@@ -869,10 +927,12 @@ impl MusicApp {
         self.media_keys.request_position_refresh();
     }
 
-    /// Размер обложки текущего экрана: полноразмерная для Now Playing,
-    /// компактная для нижней панели.
+    /// Размер обложки текущего экрана: полноразмерная для Now Playing / правого drawer,
+    /// компактная для нижней панели и списков.
     fn current_cover_size(&self) -> u32 {
-        if self.now_playing_open {
+        if self.now_playing_open
+            || (self.right_panel_open && self.right_panel_tab == RightPanelTab::NowPlaying)
+        {
             covers::COVER_FULL_SIZE
         } else {
             covers::COVER_THUMB_SIZE
@@ -1524,6 +1584,9 @@ impl MusicApp {
         let Some(id) = self.playlist_playback_id.as_deref() else {
             return Vec::new();
         };
+        if let Some(system) = SystemPlaylist::from_id(id) {
+            return self.smart_playlist_tracks(system);
+        }
         self.playlists
             .iter()
             .find(|playlist| playlist.id == id)
@@ -2615,11 +2678,108 @@ impl MusicApp {
         self.right_panel_notice = None;
     }
 
+    fn is_track_liked(&self, track: &Track) -> bool {
+        let key = track_like_key(track);
+        self.liked_tracks
+            .iter()
+            .any(|liked| track_like_key(liked) == key)
+    }
+
     fn toggle_liked_track(&mut self, track: &Track) {
         let key = track_like_key(track);
-        if !self.liked_tracks.insert(key.clone()) {
-            self.liked_tracks.remove(&key);
+        if let Some(index) = self
+            .liked_tracks
+            .iter()
+            .position(|liked| track_like_key(liked) == key)
+        {
+            self.liked_tracks.remove(index);
+        } else {
+            self.liked_tracks.insert(0, track.clone());
         }
+        if let Err(err) = storage::save_liked(&self.liked_tracks) {
+            eprintln!("[nmb] не удалось сохранить избранное: {err}");
+        }
+    }
+
+    fn hide_system_playlist(&mut self, system: SystemPlaylist) {
+        match system {
+            SystemPlaylist::Liked => self.config.show_liked_playlist = false,
+            SystemPlaylist::Cached => self.config.show_cached_playlist = false,
+        }
+        if self.selected_playlist_id.as_deref() == Some(system.id()) {
+            self.selected_playlist_id = None;
+        }
+        self.persist_config();
+    }
+
+    fn smart_playlist_count(&self, system: SystemPlaylist) -> usize {
+        match system {
+            SystemPlaylist::Liked => self.liked_tracks.len(),
+            SystemPlaylist::Cached => self
+                .cached_smart_tracks()
+                .len(),
+        }
+    }
+
+    fn cached_smart_tracks(&self) -> Vec<Track> {
+        if let Some(db) = self.db.as_ref() {
+            match db.cached_tracks() {
+                Ok(tracks) => return tracks,
+                Err(err) => eprintln!("[nmb][db] ошибка чтения кэшированных треков: {err}"),
+            }
+        }
+        let cache_dir = self.config.cache_dir();
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |track: &Track| {
+            if matches!(track.source, TrackSource::Local(_)) {
+                return;
+            }
+            if !cache::is_track_cached(&cache_dir, track) {
+                return;
+            }
+            if seen.insert(track_like_key(track)) {
+                tracks.push(track.clone());
+            }
+        };
+        for track in self
+            .local_tracks
+            .iter()
+            .chain(self.history.iter())
+            .chain(self.queue.iter())
+            .chain(self.player.playlist.iter())
+        {
+            push(track);
+        }
+        for playlist in &self.playlists {
+            for track in &playlist.tracks {
+                push(track);
+            }
+        }
+        tracks
+    }
+
+    fn smart_playlist_tracks(&self, system: SystemPlaylist) -> Vec<Track> {
+        match system {
+            SystemPlaylist::Liked => self.liked_tracks.clone(),
+            SystemPlaylist::Cached => self.cached_smart_tracks(),
+        }
+    }
+
+    fn play_system_playlist_from_start(&mut self, system: SystemPlaylist, shuffled: bool) {
+        let mut tracks = self.smart_playlist_tracks(system);
+        if tracks.is_empty() {
+            return;
+        }
+        if shuffled {
+            shuffle_tracks(&mut tracks);
+        }
+        self.stop_audio();
+        self.playlist_playback_id = Some(system.id().to_owned());
+        self.queue = tracks.clone();
+        self.player.playlist = tracks;
+        self.player.current_track = Some(0);
+        self.play_current();
     }
 
     /// Сворачиваемая правая панель Now Playing / Queue.
@@ -2791,12 +2951,11 @@ impl MusicApp {
         let mut like_clicked = false;
         let mut save_clicked = false;
         let mut copy_clicked = false;
-        let mut open_clicked = false;
         let mut artist_clicked = false;
         let mut prev_clicked = false;
         let mut play_clicked = false;
         let mut next_clicked = false;
-        let liked = self.liked_tracks.contains(&track_like_key(&track));
+        let liked = self.is_track_liked(&track);
 
         ScrollArea::vertical()
             .id_salt("right_panel_now_playing_scroll")
@@ -2954,6 +3113,11 @@ impl MusicApp {
                             ui.id().with("drawer_save"),
                             egui::vec2(action_w, action_h),
                         );
+                        let like_fill = if liked {
+                            lerp_color(theme.active(), theme.hover(), like_hover * 0.4)
+                        } else {
+                            lerp_color(theme.surface, theme.hover(), like_hover * 0.8)
+                        };
                         let like_btn = Button::new(
                             RichText::new(like_label).size(12.0).color(if liked {
                                 theme.accent
@@ -2961,12 +3125,8 @@ impl MusicApp {
                                 theme.text_primary
                             }),
                         )
-                        .fill(lerp_color(
-                            theme.surface,
-                            theme.hover(),
-                            like_hover * 0.8,
-                        ))
-                        .stroke(theme.border_stroke())
+                        .fill(like_fill)
+                        .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([action_w, action_h], like_btn).clicked() {
                             like_clicked = true;
@@ -2981,7 +3141,7 @@ impl MusicApp {
                             theme.hover(),
                             save_hover * 0.8,
                         ))
-                        .stroke(theme.border_stroke())
+                        .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
                         if ui.add_sized([action_w, action_h], save_btn).clicked() {
                             save_clicked = true;
@@ -2989,15 +3149,11 @@ impl MusicApp {
                     });
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = action_gap;
+                        let copy_w = ui.available_width().max(56.0);
                         let copy_hover = hover_anim_for_next(
                             ui,
                             ui.id().with("drawer_copy"),
-                            egui::vec2(action_w, action_h),
-                        );
-                        let open_hover = hover_anim_for_next(
-                            ui,
-                            ui.id().with("drawer_open"),
-                            egui::vec2(action_w, action_h),
+                            egui::vec2(copy_w, action_h),
                         );
                         let copy_btn = Button::new(
                             RichText::new(t.copy_url)
@@ -3009,25 +3165,10 @@ impl MusicApp {
                             theme.hover(),
                             copy_hover * 0.8,
                         ))
-                        .stroke(theme.border_stroke())
+                        .stroke(Stroke::NONE)
                         .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([action_w, action_h], copy_btn).clicked() {
+                        if ui.add_sized([copy_w, action_h], copy_btn).clicked() {
                             copy_clicked = true;
-                        }
-                        let open_btn = Button::new(
-                            RichText::new(t.open_source)
-                                .size(12.0)
-                                .color(theme.text_primary),
-                        )
-                        .fill(lerp_color(
-                            theme.surface,
-                            theme.hover(),
-                            open_hover * 0.8,
-                        ))
-                        .stroke(theme.border_stroke())
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui.add_sized([action_w, action_h], open_btn).clicked() {
-                            open_clicked = true;
                         }
                     });
                 });
@@ -3057,10 +3198,7 @@ impl MusicApp {
             self.skip(1);
         }
         if like_clicked {
-            let key = track_like_key(&track);
-            if !self.liked_tracks.insert(key.clone()) {
-                self.liked_tracks.remove(&key);
-            }
+            self.toggle_liked_track(&track);
         }
         if save_clicked {
             self.playlist_add_track = Some(track.clone());
@@ -3071,9 +3209,6 @@ impl MusicApp {
                 ui.ctx().copy_text(target);
                 self.right_panel_notice = Some(t.url_copied.to_owned());
             }
-        }
-        if open_clicked {
-            open_track_source(&track);
         }
     }
 
@@ -3813,6 +3948,7 @@ impl MusicApp {
                     .selectable(false),
                 );
                 ui.add_space(10.0);
+                let mut hide_system: Option<SystemPlaylist> = None;
 
                 for tab in [
                     Tab::Home,
@@ -3855,6 +3991,55 @@ impl MusicApp {
                         self.switch_tab(tab);
                     }
                     ui.add_space(2.0);
+                    if tab == Tab::Playlists {
+                        for system in SystemPlaylist::all() {
+                            if !system.visible(&self.config) {
+                                continue;
+                            }
+                            let active = self.player.active_tab == Tab::Playlists
+                                && self.selected_playlist_id.as_deref() == Some(system.id());
+                            let id = ui.id().with(("sidebar_system_playlist", system.id()));
+                            let active_t = anim_bool(ui.ctx(), id.with("active"), active);
+                            let hover_t = hover_anim_for_next(
+                                ui,
+                                id.with("hover"),
+                                egui::vec2(ui.available_width(), 24.0),
+                            );
+                            let fill = lerp_color(
+                                lerp_color(Color32::TRANSPARENT, theme.hover(), hover_t * 0.5),
+                                theme.active(),
+                                active_t,
+                            );
+                            let text_color =
+                                lerp_color(theme.text_muted, theme.text_primary, active_t);
+                            let label = format!("  {} {}", system.glyph(), system.title(t));
+                            let button = Button::new(
+                                RichText::new(label).size(11.0).color(text_color),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            let response = ui.add_sized([ui.available_width(), 24.0], button);
+                            if response.clicked() {
+                                self.switch_tab(Tab::Playlists);
+                                self.selected_playlist_id = Some(system.id().to_owned());
+                                self.playlist_rename_input = None;
+                                self.playlist_status = None;
+                                self.playlist_open_started = Some(Instant::now());
+                            }
+                            response.context_menu(|ui| {
+                                if menu_item(ui, &theme, t.hide) {
+                                    hide_system = Some(system);
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                        ui.add_space(2.0);
+                    }
+                }
+
+                if let Some(system) = hide_system {
+                    self.hide_system_playlist(system);
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -4892,6 +5077,25 @@ impl MusicApp {
                 })
             })
             .collect();
+        for system in SystemPlaylist::all() {
+            if !system.visible(&self.config) {
+                continue;
+            }
+            let name = system.title(t);
+            let score = if query.is_empty() {
+                0
+            } else {
+                rank_name(name, &query)
+            };
+            if query.is_empty() || score > 0 {
+                scored_playlists.push((
+                    score,
+                    system.id().to_owned(),
+                    name.to_owned(),
+                    self.smart_playlist_count(system),
+                ));
+            }
+        }
         if !query.is_empty() {
             scored_playlists.sort_by(|a, b| {
                 b.0.cmp(&a.0)
@@ -6912,6 +7116,41 @@ impl MusicApp {
             self.persist_config();
         }
 
+        // --- Smart playlists visibility ---
+        let mut smart_visibility_changed = false;
+        let mut show_liked_playlist = self.config.show_liked_playlist;
+        if settings_checkbox_row(
+            ui,
+            &theme,
+            t.show_liked_playlist,
+            &mut show_liked_playlist,
+        ) {
+            self.config.show_liked_playlist = show_liked_playlist;
+            smart_visibility_changed = true;
+        }
+        let mut show_cached_playlist = self.config.show_cached_playlist;
+        if settings_checkbox_row(
+            ui,
+            &theme,
+            t.show_cached_playlist,
+            &mut show_cached_playlist,
+        ) {
+            self.config.show_cached_playlist = show_cached_playlist;
+            smart_visibility_changed = true;
+        }
+        if smart_visibility_changed {
+            if let Some(system) = self
+                .selected_playlist_id
+                .as_deref()
+                .and_then(SystemPlaylist::from_id)
+            {
+                if !system.visible(&self.config) {
+                    self.selected_playlist_id = None;
+                }
+            }
+            self.persist_config();
+        }
+
         // --- Audio / Behavior: настройки плеера ---
         settings_section_header(ui, &theme, t.audio_behavior);
         let mut volume = self.player.volume;
@@ -7623,6 +7862,17 @@ impl MusicApp {
     }
 
     fn playlists_tab_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(system) = self
+            .selected_playlist_id
+            .as_deref()
+            .and_then(SystemPlaylist::from_id)
+        {
+            if system.visible(&self.config) {
+                self.system_playlist_detail_ui(ui, system);
+                return;
+            }
+            self.selected_playlist_id = None;
+        }
         let selected_index = self
             .selected_playlist_id
             .as_deref()
@@ -7655,7 +7905,200 @@ impl MusicApp {
         }
     }
 
-    /// Экран сетки карточек всех плейлистов.
+    /// Виртуальный системный плейлист Liked / Cached.
+    fn system_playlist_detail_ui(&mut self, ui: &mut egui::Ui, system: SystemPlaylist) {
+        let theme = self.theme.clone();
+        let language = self.config.language;
+        let t = i18n::tr(language);
+        let tracks = self.smart_playlist_tracks(system);
+        let mut back_clicked = false;
+        let mut play_all_clicked = false;
+        let mut shuffle_clicked = false;
+        let mut hide_clicked = false;
+
+        let back_label = t
+            .back
+            .trim_start_matches(|ch: char| ch == '←' || ch == ' ')
+            .trim();
+        let back_button = Button::new(
+            RichText::new(format!("< {back_label}"))
+                .size(13.0)
+                .color(theme.text_muted),
+        )
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(theme.radius_sm()));
+        if ui.add(back_button).clicked() {
+            back_clicked = true;
+        }
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            let cover_size = 108.0_f32;
+            let (cover_rect, _) = ui.allocate_exact_size(
+                egui::vec2(cover_size, cover_size),
+                Sense::hover(),
+            );
+            paint_cover_rect(ui, cover_rect, None, &theme, system.glyph(), 40.0);
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(system.title(t))
+                            .size(28.0)
+                            .strong()
+                            .color(theme.text_primary),
+                    )
+                    .truncate(),
+                );
+                let count_label = t
+                    .tracks_count
+                    .replace("{count}", &tracks.len().to_string());
+                ui.add(
+                    Label::new(
+                        RichText::new(count_label)
+                            .size(13.0)
+                            .color(theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let play_all_button = Button::new(
+                        RichText::new(t.play_all)
+                            .size(13.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(theme.accent)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(theme.radius_sm()));
+                    if ui.add(play_all_button).clicked() {
+                        play_all_clicked = true;
+                    }
+                    let shuffle_button = Button::new(
+                        RichText::new(t.shuffle)
+                            .size(13.0)
+                            .color(theme.text_primary),
+                    )
+                    .fill(theme.surface)
+                    .stroke(theme.border_stroke())
+                    .rounding(Rounding::same(theme.radius_sm()));
+                    if ui.add(shuffle_button).clicked() {
+                        shuffle_clicked = true;
+                    }
+                    let hide_button = Button::new(
+                        RichText::new(t.hide)
+                            .size(12.5)
+                            .color(theme.text_muted),
+                    )
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(theme.radius_sm()));
+                    if ui.add(hide_button).clicked() {
+                        hide_clicked = true;
+                    }
+                });
+            });
+        });
+
+        if back_clicked {
+            self.selected_playlist_id = None;
+            self.playlist_status = None;
+            return;
+        }
+        if hide_clicked {
+            self.hide_system_playlist(system);
+            return;
+        }
+        if play_all_clicked {
+            self.play_system_playlist_from_start(system, false);
+        }
+        if shuffle_clicked {
+            self.play_system_playlist_from_start(system, true);
+        }
+
+        if let Some(status) = self.playlist_status.clone() {
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    RichText::new(status)
+                        .size(12.5)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        if tracks.is_empty() {
+            empty_state(ui, t.playlist_empty);
+            return;
+        }
+
+        let current_source = self.current_track().map(|track| track.source.clone());
+        let is_playing = self.player.is_playing;
+        let cache_dir = self.config.cache_dir();
+        let mut actions = RowActions::default();
+        let mut cover_loader = PlaylistCoverLoader {
+            cache_dir: &cache_dir,
+            art_cache: &self.art_cache,
+            art_pending: &mut self.art_pending,
+            art_req_tx: &self.art_req_tx,
+            art_requests_this_frame: &mut self.art_requests_this_frame,
+        };
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                actions = render_search_rows(
+                    ui,
+                    &theme,
+                    language,
+                    &mut cover_loader,
+                    &tracks,
+                    current_source.as_ref(),
+                    is_playing,
+                    false,
+                );
+            });
+
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
+        if let Some(index) = actions.remove_from_cache {
+            if let Some(track) = tracks.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.playlist_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
+            if let Some(track) = tracks.get(index).cloned() {
+                self.playlist_add_track = Some(track);
+            }
+        } else if let Some(index) = actions.like {
+            if let Some(track) = tracks.get(index).cloned() {
+                self.toggle_liked_track(&track);
+            }
+        } else if let Some(index) = actions.queue {
+            if let Some(track) = tracks.get(index).cloned() {
+                if !self.queue.iter().any(|item| item.source == track.source) {
+                    self.queue.push(track);
+                }
+                let status = t.status_added_to_queue.to_owned();
+                self.playlist_status = Some(status.clone());
+                self.queue_status = Some(status);
+            }
+        } else if let Some(index) = actions.play {
+            if index < tracks.len() {
+                self.playlist_playback_id = Some(system.id().to_owned());
+                self.playlist_status = None;
+                self.play_track_from_vec(tracks, index);
+            }
+        }
+    }
+
+    /// Экран сетки карточек всех плейлистов (+ виртуальные Liked/Cached).
     fn playlist_grid_ui(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme.clone();
         let language = self.config.language;
@@ -7729,7 +8172,16 @@ impl MusicApp {
         }
         ui.add_space(12.0);
 
-        if self.playlists.is_empty() {
+        let mut items: Vec<PlaylistGridItem> = Vec::new();
+        for system in SystemPlaylist::all() {
+            if system.visible(&self.config) {
+                items.push(PlaylistGridItem::System(system));
+            }
+        }
+        for index in 0..self.playlists.len() {
+            items.push(PlaylistGridItem::User(index));
+        }
+        if items.is_empty() {
             empty_state(ui, t.playlists_empty);
             return;
         }
@@ -7739,8 +8191,9 @@ impl MusicApp {
         let gap = 16.0_f32;
         let columns = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
         let row_height = card_h + gap;
-        let total_rows = self.playlists.len().div_ceil(columns);
-        let mut open_index: Option<usize> = None;
+        let total_rows = items.len().div_ceil(columns);
+        let mut open_item: Option<PlaylistGridItem> = None;
+        let mut hide_system: Option<SystemPlaylist> = None;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -7750,13 +8203,30 @@ impl MusicApp {
                     ui.horizontal(|ui| {
                         for col_index in 0..columns {
                             let index = row_index * columns + col_index;
-                            if index >= self.playlists.len() {
+                            if index >= items.len() {
                                 break;
                             }
-                            let cover = self
-                                .playlist_cover_texture(index, covers::COVER_THUMB_SIZE);
-                            let Some(playlist) = self.playlists.get(index) else {
-                                continue;
+                            let item = items[index];
+                            let (name, track_count, cover, placeholder) = match item {
+                                PlaylistGridItem::System(system) => (
+                                    system.title(t).to_owned(),
+                                    self.smart_playlist_count(system),
+                                    None,
+                                    system.glyph(),
+                                ),
+                                PlaylistGridItem::User(playlist_index) => {
+                                    let cover = self
+                                        .playlist_cover_texture(playlist_index, covers::COVER_THUMB_SIZE);
+                                    let Some(playlist) = self.playlists.get(playlist_index) else {
+                                        continue;
+                                    };
+                                    (
+                                        playlist.name.clone(),
+                                        playlist.tracks.len(),
+                                        cover,
+                                        "♪",
+                                    )
+                                }
                             };
                             let predicted = egui::Rect::from_min_size(
                                 ui.cursor().min,
@@ -7768,7 +8238,6 @@ impl MusicApp {
                             } else {
                                 theme.border_stroke()
                             };
-                            let track_count = playlist.tracks.len();
                             let frame_response = Frame::none()
                                 .fill(if hovered { theme.hover() } else { theme.surface })
                                 .stroke(card_stroke)
@@ -7789,13 +8258,13 @@ impl MusicApp {
                                                 cover_rect,
                                                 cover.as_ref(),
                                                 &theme,
-                                                "♪",
+                                                placeholder,
                                                 34.0,
                                             );
                                             ui.add_space(5.0);
                                             ui.add(
                                                 Label::new(
-                                                    RichText::new(&playlist.name)
+                                                    RichText::new(&name)
                                                         .size(13.5)
                                                         .strong()
                                                         .color(theme.text_primary),
@@ -7823,20 +8292,41 @@ impl MusicApp {
                                     Sense::click(),
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand);
+                            if let PlaylistGridItem::System(system) = item {
+                                response.context_menu(|ui| {
+                                    if menu_item(ui, &theme, t.hide) {
+                                        hide_system = Some(system);
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
                             if response.clicked() {
-                                open_index = Some(index);
+                                open_item = Some(item);
                             }
                         }
                     });
                 }
             });
 
-        if let Some(index) = open_index {
-            if let Some(id) = self.playlists.get(index).map(|playlist| playlist.id.clone()) {
-                self.selected_playlist_id = Some(id);
-                self.playlist_rename_input = None;
-                self.playlist_status = None;
-                self.playlist_open_started = Some(Instant::now());
+        if let Some(system) = hide_system {
+            self.hide_system_playlist(system);
+        }
+        if let Some(item) = open_item {
+            match item {
+                PlaylistGridItem::System(system) => {
+                    self.selected_playlist_id = Some(system.id().to_owned());
+                    self.playlist_rename_input = None;
+                    self.playlist_status = None;
+                    self.playlist_open_started = Some(Instant::now());
+                }
+                PlaylistGridItem::User(index) => {
+                    if let Some(id) = self.playlists.get(index).map(|playlist| playlist.id.clone()) {
+                        self.selected_playlist_id = Some(id);
+                        self.playlist_rename_input = None;
+                        self.playlist_status = None;
+                        self.playlist_open_started = Some(Instant::now());
+                    }
+                }
             }
         }
     }
