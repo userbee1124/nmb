@@ -29,7 +29,7 @@
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "nmb";
-          version = "0.1.13";
+          version = "0.1.14";
           src = ./.;
 
           cargoLock.lockFile = ./Cargo.lock;
