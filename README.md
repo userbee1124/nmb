@@ -1,44 +1,106 @@
 # NMB
 
-A lightweight desktop music player written in Rust.
+**NMB** — lightweight desktop music player written in Rust. Designed for simplicity, performance, and a clean user experience.
 
 ## Features
 
-- Local music playback
-- YouTube integration
-- SoundCloud integration
-- Playlist management
-- Playback queue
-- Listening history
-- Lyrics support via LRCLIB
-- Album artwork
-- Desktop media controls
-- Customizable themes and settings
+- 🎵 Local music playback
+- ▶️ YouTube integration
+- ☁️ SoundCloud integration
+- 📃 Playlist management
+- 🎧 Playback queue
+- 🕘 Listening history
+- 🎤 Lyrics support via LRCLIB
+- 🖼️ Album artwork
+- 🎛️ Desktop media controls
+- 🎨 Customizable themes and settings
 
 ## Tech Stack
 
 | Technology | Purpose |
 |---|---|
-| Rust | Programming language |
-| egui / eframe | Graphical interface |
+| Rust | Main programming language |
+| egui / eframe | Graphical user interface |
 | Rodio | Audio playback |
-| yt-dlp | Online music sources |
+| yt-dlp | Online media integration |
 | Lofty | Audio metadata |
-| Serde | Serialization |
+| Serde | Serialization and configuration |
 
 ## Installation
 
-### Build from source
+### Requirements
 
-Requirements:
-- Rust and Cargo
-- ALSA development libraries
-- D-Bus and graphics dependencies
+- Rust
+- Cargo
+- ALSA
+- D-Bus
 - yt-dlp
 - curl
 
-Clone the repository:
+### Build from source
 
 ```bash
 git clone https://github.com/userbee1124/nmb.git
 cd nmb
+cargo build --release
+```
+
+### Run
+
+```bash
+./target/release/nmb
+```
+
+
+# NMB — Русская версия
+
+**NMB** — лёгкий настольный музыкальный плеер, написанный на Rust. Проект ориентирован на простоту, производительность и удобство использования.
+
+## Возможности
+
+- 🎵 Воспроизведение локальной музыки
+- ▶️ Интеграция с YouTube
+- ☁️ Интеграция с SoundCloud
+- 📃 Управление плейлистами
+- 🎧 Очередь воспроизведения
+- 🕘 История прослушивания
+- 🎤 Отображение текстов песен через LRCLIB
+- 🖼️ Обложки альбомов
+- 🎛️ Системное управление воспроизведением
+- 🎨 Настраиваемые темы и параметры
+
+## Технологический стек
+
+| Технология | Назначение |
+|---|---|
+| Rust | Основной язык программирования |
+| egui / eframe | Графический интерфейс |
+| Rodio | Воспроизведение аудио |
+| yt-dlp | Интеграция с онлайн-медиа |
+| Lofty | Работа с метаданными аудиофайлов |
+| Serde | Сериализация и конфигурация |
+
+## Установка
+
+### Зависимости
+
+- Rust
+- Cargo
+- ALSA
+- D-Bus
+- yt-dlp
+- curl
+
+### Сборка из исходного кода
+
+```bash
+git clone https://github.com/userbee1124/nmb.git
+cd nmb
+cargo build --release
+```
+
+### Запуск
+
+```bash
+./target/release/nmb
+```
