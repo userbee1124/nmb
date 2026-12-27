@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "nmb"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "eframe",
  "image",
