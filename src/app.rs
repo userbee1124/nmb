@@ -550,6 +550,9 @@ pub struct MusicApp {
     cache_yt_bytes: u64,
     cache_covers_bytes: u64,
     cache_action_status: Option<String>,
+    cache_progress: Vec<cache::CacheProgress>,
+    cache_progress_done: HashMap<String, Instant>,
+    cache_progress_dismissed: HashSet<String>,
 
     // --- Кэш YouTube ---
     is_caching: bool,
@@ -825,6 +828,9 @@ impl MusicApp {
             cache_yt_bytes,
             cache_covers_bytes,
             cache_action_status: None,
+            cache_progress: Vec::new(),
+            cache_progress_done: HashMap::new(),
+            cache_progress_dismissed: HashSet::new(),
             is_caching: false,
             cache_status: None,
             cache_request_id: 0,
@@ -1778,6 +1784,12 @@ impl MusicApp {
         self.sc_cache_request_id = self.sc_cache_request_id.wrapping_add(1);
         let request_id = self.cache_request_id;
         let sc_request_id = self.sc_cache_request_id;
+        let track_title = self
+            .player
+            .playlist
+            .get(index)
+            .map(|track| track.title.clone())
+            .unwrap_or_default();
         self.is_caching = false;
         self.cache_status = None;
         self.is_sc_caching = false;
@@ -1801,7 +1813,13 @@ impl MusicApp {
                 let tx = self.yt_cache_tx.clone();
                 let repaint = self.egui_ctx.clone();
                 std::thread::spawn(move || {
-                    let result = youtube::download_to_cache(&video_id, &cache_dir, &cookies);
+                    let result = youtube::download_to_cache_with_progress(
+                        &video_id,
+                        &cache_dir,
+                        &cookies,
+                        &track_title,
+                        || repaint.request_repaint(),
+                    );
                     if result.is_ok() {
                         let _ = youtube::enforce_cache_limit(&cache_dir, max_bytes);
                     }
@@ -1821,7 +1839,13 @@ impl MusicApp {
                 let tx = self.sc_cache_tx.clone();
                 let repaint = self.egui_ctx.clone();
                 std::thread::spawn(move || {
-                    let result = soundcloud::download_to_cache(&id, &url, &cache_root);
+                    let result = soundcloud::download_to_cache_with_progress(
+                        &id,
+                        &url,
+                        &cache_root,
+                        &track_title,
+                        || repaint.request_repaint(),
+                    );
                     let _ = tx.send((sc_request_id, index, result));
                     repaint.request_repaint();
                 });
@@ -2313,6 +2337,71 @@ impl MusicApp {
                 Err(_) => self.yt_related.clear(),
             }
         }
+    }
+
+    /// Подтягивает потокобезопасный снимок прогресса кэша и хранит завершённые
+    /// задачи ещё пару секунд (или до нажатия «×»).
+    fn drain_cache_progress(&mut self, ctx: &egui::Context) -> bool {
+        const RETAIN_DONE: Duration = Duration::from_secs(2);
+        let snapshot = cache::cache_progress_snapshot();
+        let now = Instant::now();
+        let active_ids: HashSet<String> =
+            snapshot.iter().map(|item| item.track_id.clone()).collect();
+        self.cache_progress_dismissed
+            .retain(|id| active_ids.contains(id));
+
+        for item in &snapshot {
+            if self.cache_progress_dismissed.contains(&item.track_id) {
+                continue;
+            }
+            self.cache_progress_done.remove(&item.track_id);
+            if let Some(existing) = self
+                .cache_progress
+                .iter_mut()
+                .find(|existing| existing.track_id == item.track_id)
+            {
+                *existing = item.clone();
+            } else {
+                self.cache_progress.push(item.clone());
+            }
+        }
+
+        let mut next_repaint: Option<Duration> = None;
+        self.cache_progress.retain(|item| {
+            if active_ids.contains(&item.track_id) {
+                return true;
+            }
+            let done_at = *self
+                .cache_progress_done
+                .entry(item.track_id.clone())
+                .or_insert(now);
+            let elapsed = now.saturating_duration_since(done_at);
+            if elapsed < RETAIN_DONE {
+                let remaining = RETAIN_DONE - elapsed;
+                next_repaint = Some(next_repaint.map_or(remaining, |old| old.min(remaining)));
+                true
+            } else {
+                false
+            }
+        });
+        let visible_ids: HashSet<String> = self
+            .cache_progress
+            .iter()
+            .map(|item| item.track_id.clone())
+            .collect();
+        self.cache_progress_done
+            .retain(|id, _| visible_ids.contains(id));
+        if let Some(delay) = next_repaint {
+            ctx.request_repaint_after(delay);
+        }
+        !snapshot.is_empty()
+    }
+
+    fn dismiss_cache_progress(&mut self, track_id: &str) {
+        self.cache_progress
+            .retain(|item| item.track_id != track_id);
+        self.cache_progress_done.remove(track_id);
+        self.cache_progress_dismissed.insert(track_id.to_owned());
     }
 
     fn drain_yt_cache(&mut self) {
@@ -3953,6 +4042,17 @@ impl MusicApp {
                     ui.add_space(12.0);
                 }
 
+                if tab != Tab::Settings && !self.cache_progress.is_empty() {
+                    let progress_theme = self.theme.clone();
+                    if let Some(track_id) = cache_progress_rows_ui(
+                        ui,
+                        &progress_theme,
+                        &self.cache_progress,
+                    ) {
+                        self.dismiss_cache_progress(&track_id);
+                    }
+                    ui.add_space(2.0);
+                }
                 if self.is_caching && tab != Tab::YouTube {
                     if let Some(status) = self.cache_status.clone() {
                         ui.add(
@@ -7657,6 +7757,7 @@ impl MusicApp {
             .replace("{total}", &format_mb(total_bytes, t.mb_unit));
         let cache_status = self.cache_action_status.clone();
         let mut clear_cache_clicked = false;
+        let mut dismiss_cache_progress: Option<String> = None;
 
         ui.add_space(18.0);
         ui.label(
@@ -7677,6 +7778,14 @@ impl MusicApp {
                         .size(13.0)
                         .color(cache_theme.text_primary),
                 );
+                if !self.cache_progress.is_empty() {
+                    ui.add_space(8.0);
+                    dismiss_cache_progress = cache_progress_rows_ui(
+                        ui,
+                        &cache_theme,
+                        &self.cache_progress,
+                    );
+                }
                 ui.add_space(8.0);
                 let clear_button = Button::new(
                     RichText::new(t.clear_all_cache)
@@ -7704,6 +7813,9 @@ impl MusicApp {
 
         if clear_cache_clicked {
             self.clear_all_cache_action();
+        }
+        if let Some(track_id) = dismiss_cache_progress {
+            self.dismiss_cache_progress(&track_id);
         }
         if let Some(language) = new_language {
             self.set_language(language);
@@ -10107,6 +10219,7 @@ fn handle_natural_finish(
     };
     let generation = decision.generation;
     let finished_seq = decision.finished_seq;
+    let track_title = decision.track.title.clone();
     match decision.track.source.clone() {
         TrackSource::Local(path) => {
             let Ok(mut guard) = shared.lock() else {
@@ -10147,7 +10260,13 @@ fn handle_natural_finish(
             let playlist = decision.playlist;
             let index = decision.index;
             std::thread::spawn(move || {
-                let result = youtube::download_to_cache(&video_id, &cache_dir, &cookies);
+                let result = youtube::download_to_cache_with_progress(
+                    &video_id,
+                    &cache_dir,
+                    &cookies,
+                    &track_title,
+                    || ctx.request_repaint(),
+                );
                 if result.is_ok() {
                     let _ = youtube::enforce_cache_limit(&cache_dir, max_bytes);
                 }
@@ -10200,7 +10319,13 @@ fn handle_natural_finish(
             let playlist = decision.playlist;
             let index = decision.index;
             std::thread::spawn(move || {
-                let result = soundcloud::download_to_cache(&id, &url, &cache_root);
+                let result = soundcloud::download_to_cache_with_progress(
+                    &id,
+                    &url,
+                    &cache_root,
+                    &track_title,
+                    || ctx.request_repaint(),
+                );
                 match result {
                     Ok(path) => {
                         let Ok(mut guard) = shared.lock() else {
@@ -10262,6 +10387,7 @@ impl eframe::App for MusicApp {
         self.drain_local_scan();
         self.drain_yt_events();
         self.drain_yt_cache();
+        let cache_progress_active = self.drain_cache_progress(ctx);
         self.drain_sc_events();
         self.drain_home_events(ctx);
         self.drain_lyrics_events(ctx);
@@ -10296,6 +10422,7 @@ impl eframe::App for MusicApp {
             || self.is_searching
             || self.is_loading_related
             || self.is_caching
+            || cache_progress_active
             || self.sc_searching
             || self.is_sc_caching
             || self.home_searching
@@ -10430,6 +10557,77 @@ fn read_track(path: &Path, language: Language) -> Track {
 /// Форматирует размер в мегабайтах с одним знаком после запятой.
 fn format_mb(bytes: u64, unit: &str) -> String {
     format!("{:.1} {unit}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// Компактные строки активных/недавних загрузок в кэш.
+fn cache_progress_rows_ui(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    items: &[cache::CacheProgress],
+) -> Option<String> {
+    let mut dismissed = None;
+    for progress in items {
+        Frame::none()
+            .fill(theme.surface)
+            .stroke(theme.border_stroke())
+            .rounding(Rounding::same(theme.radius_sm()))
+            .inner_margin(Margin::symmetric(10.0, 7.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let close_w = 20.0;
+                    let title_w = (ui.available_width() - close_w - 4.0).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(title_w, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&progress.title)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme.text_primary),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            );
+                        },
+                    );
+                    let close = Button::new(
+                        RichText::new("×").size(13.0).color(theme.text_muted),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(theme.radius_sm()));
+                    if ui.add_sized([close_w, 18.0], close).clicked() {
+                        dismissed = Some(progress.track_id.clone());
+                    }
+                });
+                ui.add(
+                    Label::new(
+                        RichText::new(cache::format_cache_progress(progress))
+                            .size(11.5)
+                            .color(theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+                ui.add_space(4.0);
+                let width = ui.available_width().max(1.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 4.0), Sense::hover());
+                let bar_rounding = Rounding::same((theme.rounding * 0.35).clamp(0.0, 3.0));
+                ui.painter().rect_filled(rect, bar_rounding, theme.track());
+                let fraction = cache::cache_progress_fraction(progress);
+                if fraction > 0.0 {
+                    let filled = egui::Rect::from_min_size(
+                        rect.min,
+                        egui::vec2(rect.width() * fraction, rect.height()),
+                    );
+                    ui.painter().rect_filled(filled, bar_rounding, theme.accent);
+                }
+            });
+        ui.add_space(6.0);
+    }
+    dismissed
 }
 
 fn paths_same(a: &Path, b: &Path) -> bool {

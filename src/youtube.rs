@@ -2,8 +2,9 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -216,16 +217,74 @@ fn format_yt_dlp_failure(
     message
 }
 
-/// Запускает `yt-dlp`: сначала без cookies; при bot-check/403 и настроенных
-/// cookies делает ровно один повтор с ними.
-fn run_yt_dlp_output(cookies: &YtDlpCookies, args: &[&str]) -> Result<Output, String> {
-    if !is_yt_dlp_available() {
-        return Err("yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned());
-    }
+type ProgressCallback<'a> = &'a mut dyn FnMut(u64, Option<u64>);
 
-    let run = |attempt_cookies: &YtDlpCookies| -> Result<Output, String> {
-        let full_args = build_yt_dlp_args(attempt_cookies, args);
-        eprintln!("[yt-dlp] команда: yt-dlp {}", full_args.join(" "));
+fn spawn_yt_dlp_with_progress(
+    full_args: &[String],
+    on_progress: &mut Option<ProgressCallback<'_>>,
+) -> Result<Output, String> {
+    let mut child = Command::new("yt-dlp")
+        .args(full_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                "yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned()
+            } else {
+                format!("Не удалось запустить yt-dlp: {err}")
+            }
+        })?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_thread = stderr.map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut stdout_buf = Vec::new();
+    if let Some(stdout) = stdout {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if let Some(callback) = on_progress.as_mut() {
+                if let Some((downloaded, total)) =
+                    crate::cache::parse_yt_dlp_progress_line(&line)
+                {
+                    (**callback)(downloaded, total);
+                }
+            }
+            stdout_buf.extend_from_slice(line.as_bytes());
+            stdout_buf.push(b'\n');
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|err| format!("Не удалось дождаться yt-dlp: {err}"))?;
+    let stderr = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout: stdout_buf,
+        stderr,
+    })
+}
+
+fn run_single_yt_dlp(
+    cookies: &YtDlpCookies,
+    args: &[&str],
+    on_progress: &mut Option<ProgressCallback<'_>>,
+) -> Result<Output, String> {
+    let full_args = build_yt_dlp_args(cookies, args);
+    eprintln!("[yt-dlp] команда: yt-dlp {}", full_args.join(" "));
+    if on_progress.is_some() {
+        spawn_yt_dlp_with_progress(&full_args, on_progress)
+    } else {
         Command::new("yt-dlp")
             .args(&full_args)
             .output()
@@ -236,9 +295,25 @@ fn run_yt_dlp_output(cookies: &YtDlpCookies, args: &[&str]) -> Result<Output, St
                     format!("Не удалось запустить yt-dlp: {err}")
                 }
             })
-    };
+    }
+}
 
-    let first = run(&cookieless(cookies))?;
+/// Запускает `yt-dlp`: сначала без cookies; при bot-check/403 и настроенных
+/// cookies делает ровно один повтор с ними.
+fn run_yt_dlp_output(cookies: &YtDlpCookies, args: &[&str]) -> Result<Output, String> {
+    run_yt_dlp_output_progress(cookies, args, None)
+}
+
+fn run_yt_dlp_output_progress(
+    cookies: &YtDlpCookies,
+    args: &[&str],
+    mut on_progress: Option<ProgressCallback<'_>>,
+) -> Result<Output, String> {
+    if !is_yt_dlp_available() {
+        return Err("yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned());
+    }
+
+    let first = run_single_yt_dlp(&cookieless(cookies), args, &mut on_progress)?;
     if first.status.success() {
         return Ok(first);
     }
@@ -255,7 +330,7 @@ fn run_yt_dlp_output(cookies: &YtDlpCookies, args: &[&str]) -> Result<Output, St
             "[yt-dlp] доступ ограничен без cookies, повторяю 1 раз с cookies: {}",
             cookie_source_description(cookies)
         );
-        let second = run(cookies)?;
+        let second = run_single_yt_dlp(cookies, args, &mut on_progress)?;
         if second.status.success() {
             return Ok(second);
         }
@@ -740,6 +815,17 @@ pub fn download_to_cache(
     cache_dir: &Path,
     cookies: &YtDlpCookies,
 ) -> Result<PathBuf, String> {
+    download_to_cache_with_progress(video_id, cache_dir, cookies, "", || {})
+}
+
+/// Скачивает аудио в кэш, транслируя прогресс в общий реестр и вызывая `on_update`.
+pub fn download_to_cache_with_progress(
+    video_id: &str,
+    cache_dir: &Path,
+    cookies: &YtDlpCookies,
+    title: &str,
+    mut on_update: impl FnMut(),
+) -> Result<PathBuf, String> {
     let video_id = validate_cache_video_id(video_id)?;
     if let Some(cached) = find_cached_audio(cache_dir, video_id) {
         return Ok(cached);
@@ -756,9 +842,12 @@ pub fn download_to_cache(
         .to_string_lossy()
         .into_owned();
     let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let progress_id = format!("yt:{video_id}");
     let args = [
         "--no-playlist",
-        "--no-progress",
+        "--newline",
+        "--progress-template",
+        crate::cache::YT_DLP_PROGRESS_TEMPLATE,
         "-f",
         "bestaudio[ext=m4a]/bestaudio",
         "-x",
@@ -770,8 +859,15 @@ pub fn download_to_cache(
         template.as_str(),
         url.as_str(),
     ];
-    run_yt_dlp_output(cookies, &args)
-        .map_err(|err| format!("Не удалось скачать аудио YouTube: {err}"))?;
+    crate::cache::begin_cache_progress(&progress_id, title);
+    on_update();
+    let mut on_progress = |downloaded: u64, total: Option<u64>| {
+        crate::cache::report_cache_progress(&progress_id, downloaded, total);
+        on_update();
+    };
+    let result = run_yt_dlp_output_progress(cookies, &args, Some(&mut on_progress));
+    crate::cache::finish_cache_progress(&progress_id);
+    result.map_err(|err| format!("Не удалось скачать аудио YouTube: {err}"))?;
 
     find_cached_audio(cache_dir, video_id).ok_or_else(|| {
         format!("yt-dlp завершился успешно, но файл кэша для {video_id} не найден")

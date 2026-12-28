@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use crate::models::{Track, TrackSource};
@@ -55,6 +56,76 @@ fn run_yt_dlp(args: &[&str]) -> Result<String, String> {
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn run_yt_dlp_with_progress(
+    args: &[&str],
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<String, String> {
+    if !is_yt_dlp_available() {
+        return Err("yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned());
+    }
+
+    eprintln!("[soundcloud][yt-dlp] команда: yt-dlp {}", args.join(" "));
+    let mut child = Command::new("yt-dlp")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                "yt-dlp не найден в PATH. Установите yt-dlp и перезапустите плеер.".to_owned()
+            } else {
+                format!("Не удалось запустить yt-dlp: {err}")
+            }
+        })?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_thread = stderr.map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut reader = BufReader::new(stderr);
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut stdout_buf = Vec::new();
+    if let Some(stdout) = stdout {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if let Some((downloaded, total)) = crate::cache::parse_yt_dlp_progress_line(&line) {
+                on_progress(downloaded, total);
+            }
+            stdout_buf.extend_from_slice(line.as_bytes());
+            stdout_buf.push(b'\n');
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|err| format!("Не удалось дождаться yt-dlp: {err}"))?;
+    let stderr = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr_all = String::from_utf8_lossy(&stderr).into_owned();
+        eprintln!(
+            "[soundcloud][yt-dlp] ошибка выхода ({}, code={:?}); stderr:\n{}",
+            status,
+            status.code(),
+            stderr_all
+        );
+        let stderr = stderr_all.trim();
+        return Err(if stderr.is_empty() {
+            format!("yt-dlp завершился с ошибкой ({status})")
+        } else {
+            format!("yt-dlp завершился с ошибкой ({status}):\n{stderr}")
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&stdout_buf).trim().to_owned())
 }
 
 fn value_stringish(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -172,6 +243,17 @@ fn validate_sc_id(id: &str) -> Result<&str, String> {
 
 /// Скачивает аудио SoundCloud в `{cache_dir}/soundcloud/sc_{id}.mp3` без cookies.
 pub fn download_to_cache(id: &str, url: &str, cache_dir: &Path) -> Result<PathBuf, String> {
+    download_to_cache_with_progress(id, url, cache_dir, "", || {})
+}
+
+/// Скачивает аудио SoundCloud, транслируя прогресс в общий реестр и вызывая `on_update`.
+pub fn download_to_cache_with_progress(
+    id: &str,
+    url: &str,
+    cache_dir: &Path,
+    title: &str,
+    mut on_update: impl FnMut(),
+) -> Result<PathBuf, String> {
     let id = validate_sc_id(id)?;
     let sc_dir = cache_dir.join("soundcloud");
     let target = sc_dir.join(format!("sc_{id}.mp3"));
@@ -197,9 +279,12 @@ pub fn download_to_cache(id: &str, url: &str, cache_dir: &Path) -> Result<PathBu
         .join(format!("sc_{id}.%(ext)s"))
         .to_string_lossy()
         .into_owned();
+    let progress_id = format!("sc:{id}");
     let args = [
         "--no-playlist",
-        "--no-progress",
+        "--newline",
+        "--progress-template",
+        crate::cache::YT_DLP_PROGRESS_TEMPLATE,
         "--force-overwrites",
         "-f",
         "bestaudio",
@@ -212,7 +297,15 @@ pub fn download_to_cache(id: &str, url: &str, cache_dir: &Path) -> Result<PathBu
         template.as_str(),
         url,
     ];
-    run_yt_dlp(&args).map_err(|err| format!("Не удалось скачать аудио SoundCloud: {err}"))?;
+    crate::cache::begin_cache_progress(&progress_id, title);
+    on_update();
+    let mut on_progress = |downloaded: u64, total: Option<u64>| {
+        crate::cache::report_cache_progress(&progress_id, downloaded, total);
+        on_update();
+    };
+    let result = run_yt_dlp_with_progress(&args, &mut on_progress);
+    crate::cache::finish_cache_progress(&progress_id);
+    result.map_err(|err| format!("Не удалось скачать аудио SoundCloud: {err}"))?;
 
     let metadata = std::fs::metadata(&target)
         .map_err(|err| format!("Файл кэша SoundCloud {} не найден: {err}", target.display()))?;
