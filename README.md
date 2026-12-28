@@ -2,6 +2,10 @@
 
 **NMB** — lightweight desktop music player written in Rust. Designed for simplicity, performance, and a clean user experience.
 
+Screenshots:
+<img width="1920" height="1080" alt="shot-20261228-084806" src="https://github.com/user-attachments/assets/c66f709b-2d8d-45b0-90f6-00ae5f292b2f" />
+<img width="1920" height="1080" alt="shot-20261228-084802" src="https://github.com/user-attachments/assets/461c947f-e4bc-4055-83a7-dd31aa3280b2" />
+
 ## Features
 
 - 🎵 Local music playback
