@@ -211,6 +211,10 @@ pub struct Strings {
     pub refresh: &'static str,
     /// Заголовок рекомендаций на Home.
     pub recommendations: &'static str,
+    /// Полка недавних прослушиваний на Home.
+    pub listen_again: &'static str,
+    /// Полка давно не проигрывавшихся треков на Home.
+    pub long_time_no_see: &'static str,
     /// Кнопка очистки строки поиска.
     pub clear_search: &'static str,
     /// Секция настроек «Внешний вид».
@@ -453,6 +457,8 @@ static EN: Strings = Strings {
     nothing_found: "Nothing found",
     refresh: "Refresh",
     recommendations: "Recommended",
+    listen_again: "Listen Again",
+    long_time_no_see: "Long Time No See",
     clear_search: "Clear",
     appearance: "Appearance",
     sidebar: "Sidebar",
@@ -654,6 +660,8 @@ static RU: Strings = Strings {
     nothing_found: "Ничего не найдено",
     refresh: "Обновить",
     recommendations: "Рекомендации",
+    listen_again: "Послушать снова",
+    long_time_no_see: "Давно не слушали",
     clear_search: "Очистить",
     appearance: "Внешний вид",
     sidebar: "Боковая панель",
@@ -772,6 +780,8 @@ mod tests {
             assert!(!t.search_home.is_empty());
             assert!(!t.refresh.is_empty());
             assert!(!t.recommendations.is_empty());
+            assert!(!t.listen_again.is_empty());
+            assert!(!t.long_time_no_see.is_empty());
             assert!(!t.clear_search.is_empty());
             assert!(!t.appearance.is_empty());
             assert!(!t.sidebar.is_empty());

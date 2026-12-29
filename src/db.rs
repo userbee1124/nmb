@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     cover_url TEXT,
     is_cached INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0,
+    play_count INTEGER NOT NULL DEFAULT 0,
+    last_played_at INTEGER NOT NULL DEFAULT 0,
     UNIQUE(source, path_or_url)
 );
 
@@ -125,6 +127,7 @@ impl Database {
         conn.busy_timeout(std::time::Duration::from_millis(2000))
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
+        ensure_track_history_columns(&conn).map_err(db_err)?;
         Ok(Self { conn })
     }
 
@@ -260,6 +263,111 @@ impl Database {
                     path_or_url,
                     cover_url,
                 ))
+            })
+            .map_err(db_err)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            tracks.push(row.map_err(db_err)?);
+        }
+        Ok(tracks)
+    }
+
+    /// Учитывает проигрывание трека для полок «Listen Again» / «Long Time No See».
+    pub fn record_track_played(
+        &self,
+        track: &Track,
+        is_cached: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        let (source, path_or_url) = track_source_encoded(track);
+        self.conn
+            .execute(
+                "INSERT INTO tracks (
+                     source, title, artist, album, duration_secs, path_or_url,
+                     cover_url, is_cached, updated_at, play_count, last_played_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)
+                 ON CONFLICT(source, path_or_url) DO UPDATE SET
+                     title = excluded.title,
+                     artist = excluded.artist,
+                     album = excluded.album,
+                     duration_secs = excluded.duration_secs,
+                     cover_url = excluded.cover_url,
+                     is_cached = excluded.is_cached,
+                     updated_at = excluded.updated_at,
+                     play_count = tracks.play_count + 1,
+                     last_played_at = excluded.last_played_at",
+                params![
+                    source,
+                    track.title,
+                    track.artist,
+                    track.album,
+                    track.duration_secs as i64,
+                    path_or_url,
+                    track.cover_url,
+                    if is_cached { 1_i64 } else { 0_i64 },
+                    now,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Треки с историей прослушиваний: чаще всего играемые и недавние.
+    pub fn listen_again_tracks(
+        &self,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Track>, String> {
+        let limit = limit.clamp(1, 50) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT source, title, artist, album, duration_secs,
+                        path_or_url, cover_url
+                 FROM tracks
+                 WHERE last_played_at > 0 AND (?1 IS NULL OR source = ?1)
+                 ORDER BY play_count DESC, last_played_at DESC, title COLLATE NOCASE
+                 LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![source, limit], |row| {
+                decode_track_columns(row)
+            })
+            .map_err(db_err)?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            tracks.push(row.map_err(db_err)?);
+        }
+        Ok(tracks)
+    }
+
+    /// Треки, которые давно не проигрывались (`last_played_at < before`).
+    pub fn long_time_no_see_tracks(
+        &self,
+        source: Option<&str>,
+        before: i64,
+        limit: usize,
+    ) -> Result<Vec<Track>, String> {
+        let limit = limit.clamp(1, 50) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT source, title, artist, album, duration_secs,
+                        path_or_url, cover_url
+                 FROM tracks
+                 WHERE last_played_at > 0
+                   AND last_played_at < ?2
+                   AND (?1 IS NULL OR source = ?1)
+                 ORDER BY last_played_at ASC, play_count DESC, title COLLATE NOCASE
+                 LIMIT ?3",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![source, before, limit], |row| {
+                decode_track_columns(row)
             })
             .map_err(db_err)?;
         let mut tracks = Vec::new();
@@ -499,6 +607,38 @@ pub fn sanitize_fts_query(query: &str) -> String {
         .join(" ")
 }
 
+/// Добавляет колонки истории прослушиваний в существующие БД (миграция без потери данных).
+fn ensure_track_history_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut has_play_count = false;
+    let mut has_last_played_at = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(tracks)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in rows {
+            match name?.as_str() {
+                "play_count" => has_play_count = true,
+                "last_played_at" => has_last_played_at = true,
+                _ => {}
+            }
+        }
+    }
+    if !has_play_count {
+        conn.execute_batch(
+            "ALTER TABLE tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !has_last_played_at {
+        conn.execute_batch(
+            "ALTER TABLE tracks ADD COLUMN last_played_at INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tracks_last_played
+             ON tracks(last_played_at DESC);",
+    )?;
+    Ok(())
+}
+
 fn trim_search_history_conn(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM search_history WHERE query_norm NOT IN (
@@ -526,6 +666,25 @@ fn track_source_encoded(track: &Track) -> (&'static str, String) {
             (SOURCE_SOUNDCLOUD, encoded)
         }
     }
+}
+
+fn decode_track_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
+    let source: String = row.get(0)?;
+    let title: String = row.get(1)?;
+    let artist: String = row.get(2)?;
+    let album: String = row.get(3)?;
+    let duration_secs: i64 = row.get(4)?;
+    let path_or_url: String = row.get(5)?;
+    let cover_url: Option<String> = row.get(6)?;
+    Ok(decode_track(
+        &source,
+        title,
+        artist,
+        album,
+        duration_secs,
+        path_or_url,
+        cover_url,
+    ))
 }
 
 fn decode_track(
@@ -700,6 +859,72 @@ mod tests {
             .get_search_cache(SOURCE_SOUNDCLOUD, "daft punk", 2000)
             .unwrap();
         assert!(cached.is_none());
+    }
+
+    #[test]
+    fn play_history_shelves_sort_filter_and_limit() {
+        let db = Database::open_in_memory().unwrap();
+        let local_a = track(
+            "Local A",
+            "Artist",
+            "",
+            TrackSource::Local(PathBuf::from("/music/a.mp3")),
+        );
+        let local_old = track(
+            "Local Old",
+            "Artist",
+            "",
+            TrackSource::Local(PathBuf::from("/music/old.mp3")),
+        );
+        let sc = track(
+            "SC Track",
+            "Artist",
+            "",
+            TrackSource::SoundCloud {
+                id: "sc-1".to_owned(),
+                url: "https://soundcloud.com/a/b".to_owned(),
+            },
+        );
+        let yt = track(
+            "YT Track",
+            "Artist",
+            "",
+            TrackSource::YouTube("yt-1".to_owned()),
+        );
+        db.record_track_played(&local_a, true, 100).unwrap();
+        db.record_track_played(&local_a, true, 500).unwrap();
+        db.record_track_played(&local_old, true, 50).unwrap();
+        db.record_track_played(&sc, true, 200).unwrap();
+        db.record_track_played(&yt, true, 300).unwrap();
+
+        let listen = db.listen_again_tracks(None, 2).unwrap();
+        assert_eq!(listen.len(), 2);
+        assert_eq!(listen[0].title, "Local A");
+        assert_eq!(listen[1].title, "YT Track");
+
+        let youtube = db.listen_again_tracks(Some(SOURCE_YOUTUBE), 10).unwrap();
+        assert_eq!(youtube.len(), 1);
+        assert_eq!(youtube[0].title, "YT Track");
+
+        let old = db.long_time_no_see_tracks(None, 550, 10).unwrap();
+        assert_eq!(
+            old.iter().map(|item| item.title.as_str()).collect::<Vec<_>>(),
+            vec!["Local Old", "SC Track", "YT Track", "Local A"]
+        );
+        let old_recent = db.long_time_no_see_tracks(None, 250, 10).unwrap();
+        assert_eq!(
+            old_recent
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Local Old", "SC Track"]
+        );
+        let old_sc = db
+            .long_time_no_see_tracks(Some(SOURCE_SOUNDCLOUD), 250, 10)
+            .unwrap();
+        assert_eq!(old_sc.len(), 1);
+        assert_eq!(old_sc[0].title, "SC Track");
+        assert!(db.long_time_no_see_tracks(None, 10, 10).unwrap().is_empty());
     }
 
     #[test]

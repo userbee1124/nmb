@@ -42,6 +42,13 @@ const MAX_ARTIST_ONLINE_CACHE: usize = 24;
 const MAX_LYRICS_CACHE: usize = 64;
 /// Максимум результатов одного онлайн-поиска.
 const MAX_SEARCH_RESULTS: usize = 50;
+/// Максимум треков в одной горизонтальной полке Home.
+const HOME_SHELF_LIMIT: usize = 16;
+/// Порог «давно не слушали» для полки Long Time No See (7 дней).
+const HOME_SHELF_LONG_AGO_SECS: i64 = 7 * 24 * 60 * 60;
+const HOME_SHELF_CARD_W: f32 = 132.0;
+const HOME_SHELF_CARD_H: f32 = 176.0;
+const HOME_SHELF_COVER: f32 = 116.0;
 /// Максимум записей в LRU-кэше онлайн-результатов поиска.
 const SEARCH_CACHE_LIMIT: usize = 32;
 /// TTL кэша онлайн-результатов поиска (fallback без SQLite).
@@ -334,6 +341,8 @@ enum HomeListKind {
     SoundCloudRecs,
     YouTubeRecs,
     Search,
+    ListenAgain,
+    LongTimeNoSee,
 }
 
 /// Данные онлайн-треков артиста из SoundCloud и YouTube.
@@ -606,6 +615,11 @@ pub struct MusicApp {
     home_yt_recs_request_id: u64,
     home_yt_recs_tx: Sender<(u64, Result<Vec<Track>, String>)>,
     home_yt_recs_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+    home_listen_again: Vec<Track>,
+    home_long_time_no_see: Vec<Track>,
+    home_shelves_filter: Option<HomeSourceFilter>,
+    home_shelves_revision: u64,
+    home_history_revision: u64,
 
     // --- Онлайн-данные артиста ---
     artist_online_cache: HashMap<String, ArtistOnlineData>,
@@ -877,6 +891,11 @@ impl MusicApp {
             home_yt_recs_request_id: 0,
             home_yt_recs_tx,
             home_yt_recs_rx,
+            home_listen_again: Vec::new(),
+            home_long_time_no_see: Vec::new(),
+            home_shelves_filter: None,
+            home_shelves_revision: 0,
+            home_history_revision: 0,
             yt_input: String::new(),
             yt_results: Vec::new(),
             yt_related: Vec::new(),
@@ -1668,6 +1687,15 @@ impl MusicApp {
     }
 
     fn record_history(&mut self, track: Track) {
+        if let Some(db) = self.db.as_ref() {
+            let cache_dir = self.config.cache_dir();
+            let is_cached = matches!(track.source, TrackSource::Local(_))
+                || cache::is_track_cached(&cache_dir, &track);
+            if let Err(err) = db.record_track_played(&track, is_cached, db::unix_now()) {
+                eprintln!("[nmb][db] ошибка записи истории прослушиваний: {err}");
+            }
+        }
+        self.home_history_revision = self.home_history_revision.wrapping_add(1);
         if storage::push_history(&mut self.history, track) {
             if let Err(err) = storage::save_history(&self.history) {
                 eprintln!("[nmb] не удалось сохранить историю: {err}");
@@ -5727,6 +5755,8 @@ impl MusicApp {
                 HomeListKind::SoundCloudRecs => self.home_recommendations.clone(),
                 HomeListKind::YouTubeRecs => self.home_yt_recommendations.clone(),
                 HomeListKind::Search => self.home_results.clone(),
+                HomeListKind::ListenAgain => self.home_listen_again.clone(),
+                HomeListKind::LongTimeNoSee => self.home_long_time_no_see.clone(),
             };
             self.play_track_from_vec(tracks, index);
         } else if let Some(index) = actions.queue {
@@ -5748,6 +5778,8 @@ impl MusicApp {
             HomeListKind::SoundCloudRecs => self.home_recommendations.get(index).cloned(),
             HomeListKind::YouTubeRecs => self.home_yt_recommendations.get(index).cloned(),
             HomeListKind::Search => self.home_results.get(index).cloned(),
+            HomeListKind::ListenAgain => self.home_listen_again.get(index).cloned(),
+            HomeListKind::LongTimeNoSee => self.home_long_time_no_see.get(index).cloned(),
         }
     }
 
@@ -5771,6 +5803,47 @@ impl MusicApp {
             repaint.request_repaint();
         });
         self.egui_ctx.request_repaint();
+    }
+
+    /// Лениво обновляет SQLite-полки Home только при смене фильтра или после проигрывания.
+    fn ensure_home_shelves(&mut self) {
+        let filter = self.config.home_source_filter;
+        if self.home_shelves_filter == Some(filter)
+            && self.home_shelves_revision == self.home_history_revision
+        {
+            return;
+        }
+        self.home_shelves_filter = Some(filter);
+        self.home_shelves_revision = self.home_history_revision;
+        let (listen_again, long_time_no_see) = if let Some(db) = self.db.as_ref() {
+            let source = match filter {
+                HomeSourceFilter::All => None,
+                HomeSourceFilter::Local => Some("local"),
+                HomeSourceFilter::YouTube => Some(db::SOURCE_YOUTUBE),
+                HomeSourceFilter::SoundCloud => Some(db::SOURCE_SOUNDCLOUD),
+            };
+            let listen_again = match db.listen_again_tracks(source, HOME_SHELF_LIMIT) {
+                Ok(tracks) => tracks,
+                Err(err) => {
+                    eprintln!("[nmb][db] ошибка чтения Listen Again: {err}");
+                    Vec::new()
+                }
+            };
+            let cutoff = db::unix_now().saturating_sub(HOME_SHELF_LONG_AGO_SECS);
+            let long_time_no_see =
+                match db.long_time_no_see_tracks(source, cutoff, HOME_SHELF_LIMIT) {
+                    Ok(tracks) => tracks,
+                    Err(err) => {
+                        eprintln!("[nmb][db] ошибка чтения Long Time No See: {err}");
+                        Vec::new()
+                    }
+                };
+            (listen_again, long_time_no_see)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.home_listen_again = listen_again;
+        self.home_long_time_no_see = long_time_no_see;
     }
 
     fn reset_home_search(&mut self) {
@@ -6517,6 +6590,7 @@ impl MusicApp {
             if self.home_input.trim().is_empty() {
                 self.start_home_recommendations(true);
                 self.start_home_youtube_recommendations(true);
+                self.home_shelves_filter = None;
             } else {
                 let query = self.home_input.clone();
                 self.record_search_history(&query);
@@ -6528,6 +6602,9 @@ impl MusicApp {
         }
 
         let showing_recommendations = self.home_input.trim().is_empty();
+        if showing_recommendations {
+            self.ensure_home_shelves();
+        }
         let query = normalize_search_query(&self.home_input);
         let recent_history = if showing_recommendations {
             self.search_history_entries()
@@ -6691,6 +6768,9 @@ impl MusicApp {
         let current_source = self.current_track().map(|track| track.source.clone());
         let is_playing = self.player.is_playing;
         let cache_dir = self.config.cache_dir();
+        let shelf_theme = self.theme.clone();
+        let mut listen_again_actions = RowActions::default();
+        let mut long_time_actions = RowActions::default();
         let mut sc_actions = RowActions::default();
         let mut yt_actions = RowActions::default();
         let mut search_actions = RowActions::default();
@@ -6700,6 +6780,8 @@ impl MusicApp {
         let yt_error = self.home_yt_recs_error.clone();
         let sc_tracks = &self.home_recommendations;
         let yt_tracks = &self.home_yt_recommendations;
+        let listen_again_tracks = &self.home_listen_again;
+        let long_time_tracks = &self.home_long_time_no_see;
         let show_source_badge = source_filter == HomeSourceFilter::All;
         let sc_search_error = self.home_sc_error.clone();
         let yt_search_error = self.home_yt_error.clone();
@@ -6722,6 +6804,32 @@ impl MusicApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 if showing_recommendations {
+                    if !listen_again_tracks.is_empty() {
+                        listen_again_actions = render_home_shelf(
+                            ui,
+                            &shelf_theme,
+                            language,
+                            &mut cover_loader,
+                            "listen_again",
+                            t.listen_again,
+                            listen_again_tracks,
+                            current_source.as_ref(),
+                        );
+                        ui.add_space(14.0);
+                    }
+                    if !long_time_tracks.is_empty() {
+                        long_time_actions = render_home_shelf(
+                            ui,
+                            &shelf_theme,
+                            language,
+                            &mut cover_loader,
+                            "long_time_no_see",
+                            t.long_time_no_see,
+                            long_time_tracks,
+                            current_source.as_ref(),
+                        );
+                        ui.add_space(14.0);
+                    }
                     ui.add(
                         Label::new(
                             RichText::new(t.recommendations)
@@ -6911,6 +7019,12 @@ impl MusicApp {
                 }
             });
 
+        self.dispatch_home_row_actions(
+            ui.ctx(),
+            listen_again_actions,
+            HomeListKind::ListenAgain,
+        );
+        self.dispatch_home_row_actions(ui.ctx(), long_time_actions, HomeListKind::LongTimeNoSee);
         self.dispatch_home_row_actions(ui.ctx(), sc_actions, HomeListKind::SoundCloudRecs);
         self.dispatch_home_row_actions(ui.ctx(), yt_actions, HomeListKind::YouTubeRecs);
         self.dispatch_home_row_actions(ui.ctx(), search_actions, HomeListKind::Search);
@@ -9912,6 +10026,284 @@ fn render_soundcloud_rows(
         current_source,
         is_playing,
     )
+}
+
+/// Горизонтальная полка Home: заголовок, стрелки прокрутки и карточки.
+#[allow(clippy::too_many_arguments)]
+fn render_home_shelf(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    shelf_id: &str,
+    title: &str,
+    tracks: &[Track],
+    current_source: Option<&TrackSource>,
+) -> RowActions {
+    let mut actions = RowActions::default();
+    let mut scroll_delta = 0.0_f32;
+    let step = (HOME_SHELF_CARD_W + 8.0) * 2.0;
+    ui.horizontal(|ui| {
+        ui.add(
+            Label::new(
+                RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(theme.text_primary),
+            )
+            .selectable(false),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let arrow_rounding = Rounding::same(theme.radius_sm());
+            let right_button = Button::new(
+                RichText::new(">")
+                    .size(12.0)
+                    .color(theme.text_muted),
+            )
+            .fill(theme.surface)
+            .stroke(Stroke::new(1.0_f32, theme.border()))
+            .rounding(arrow_rounding);
+            if ui
+                .add_sized([24.0, 22.0], right_button)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                scroll_delta = -step;
+            }
+            let left_button = Button::new(
+                RichText::new("<")
+                    .size(12.0)
+                    .color(theme.text_muted),
+            )
+            .fill(theme.surface)
+            .stroke(Stroke::new(1.0_f32, theme.border()))
+            .rounding(arrow_rounding);
+            if ui
+                .add_sized([24.0, 22.0], left_button)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                scroll_delta = step;
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    let len = tracks.len();
+    ScrollArea::horizontal()
+        .id_salt(("home_shelf_scroll", shelf_id))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if scroll_delta != 0.0 {
+                ui.scroll_with_delta(egui::vec2(scroll_delta, 0.0));
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for index in 0..len {
+                    let Some(track) = tracks.get(index) else {
+                        continue;
+                    };
+                    let selected =
+                        current_source.is_some_and(|source| source == &track.source);
+                    let cached = cache::is_track_cached(cover_loader.cache_dir, track);
+                    let cover = cover_loader.cover_for(track);
+                    let card_actions = draw_home_shelf_card(
+                        ui,
+                        theme,
+                        language,
+                        shelf_id,
+                        track,
+                        index,
+                        len,
+                        selected,
+                        cached,
+                        cover.as_ref(),
+                    );
+                    merge_row_actions(&mut actions, card_actions);
+                }
+            });
+        });
+    actions
+}
+
+/// Квадратная карточка полки Home: клик запускает трек, действия — в `...` / ПКМ.
+#[allow(clippy::too_many_arguments)]
+fn draw_home_shelf_card(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    shelf_id: &str,
+    track: &Track,
+    index: usize,
+    len: usize,
+    selected: bool,
+    cached: bool,
+    cover: Option<&TextureHandle>,
+) -> RowActions {
+    let t = i18n::tr(language);
+    let mut actions = RowActions::default();
+    let card_id = ui.id().with(("home_shelf_card", shelf_id, index));
+    let card_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(HOME_SHELF_CARD_W, HOME_SHELF_CARD_H),
+    );
+    let response = ui
+        .interact(card_rect, card_id.with("click"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let fill = if selected {
+        theme.active()
+    } else if hovered {
+        theme.hover()
+    } else {
+        theme.surface
+    };
+    let border = Stroke::new(
+        1.0_f32,
+        if selected { theme.accent } else { theme.border() },
+    );
+    let flags = TrackRowFlags {
+        show_cover: true,
+        allow_drag: false,
+        show_cache_action: false,
+        show_reorder_buttons: false,
+        show_source_badge: false,
+    };
+    let mut menu_action_taken = false;
+    let mut menu_button_clicked = false;
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+        Frame::none()
+            .fill(fill)
+            .stroke(border)
+            .rounding(Rounding::same(theme.radius_md()))
+            .inner_margin(Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(HOME_SHELF_CARD_W - 16.0, HOME_SHELF_CARD_H - 16.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(HOME_SHELF_CARD_W - 16.0);
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 5.0);
+                        let (cover_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(HOME_SHELF_COVER, HOME_SHELF_COVER),
+                            Sense::hover(),
+                        );
+                        paint_sharp_cover_rect(
+                            ui,
+                            cover_rect,
+                            cover,
+                            theme,
+                            &artist_initials(&track.artist),
+                            28.0,
+                        );
+                        ui.add_space(1.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let menu_width = 18.0_f32;
+                            let text_width =
+                                (ui.available_width() - menu_width - 2.0).max(20.0);
+                            let text_height =
+                                stacked_text_height(ui, 13.0, 11.0, 1.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_width, text_height),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(text_width);
+                                    ui.set_clip_rect(
+                                        ui.max_rect().intersect(ui.clip_rect()),
+                                    );
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&track.title)
+                                                .size(13.0)
+                                                .color(theme.text_primary),
+                                        )
+                                        .selectable(false)
+                                        .truncate(),
+                                    );
+                                    let source_short = match &track.source {
+                                        TrackSource::Local(_) => "LOCAL",
+                                        TrackSource::SoundCloud { .. } => "SC",
+                                        TrackSource::YouTube(_) => "YT",
+                                    };
+                                    let artist_text = format!(
+                                        "{} · {}",
+                                        track.artist, source_short
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(artist_text)
+                                                .size(11.0)
+                                                .color(theme.text_muted),
+                                        )
+                                        .selectable(false)
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(menu_width, 24.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().button_padding =
+                                        egui::vec2(2.0, 1.0);
+                                    let menu_response = ui.menu_button(
+                                        RichText::new("...")
+                                            .size(12.0)
+                                            .color(theme.text_muted),
+                                        |ui| {
+                                            if track_row_menu_ui(
+                                                ui,
+                                                theme,
+                                                t,
+                                                track,
+                                                index,
+                                                len,
+                                                cached,
+                                                flags,
+                                                &mut actions,
+                                            ) {
+                                                menu_action_taken = true;
+                                            }
+                                        },
+                                    );
+                                    if menu_response.response.clicked() {
+                                        menu_button_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                    },
+                );
+            });
+    });
+    ui.advance_cursor_after_rect(card_rect);
+
+    response.context_menu(|ui| {
+        if track_row_menu_ui(
+            ui,
+            theme,
+            t,
+            track,
+            index,
+            len,
+            cached,
+            flags,
+            &mut actions,
+        ) {
+            menu_action_taken = true;
+        }
+    });
+
+    if !menu_action_taken && !menu_button_clicked && response.clicked() {
+        actions.play = Some(index);
+    }
+    actions
 }
 
 /// Загрузчик компактных обложек для видимых строк плейлиста (через общий
