@@ -190,7 +190,7 @@ impl Database {
         if match_expr.is_empty() {
             return Ok(Vec::new());
         }
-        let limit = limit.clamp(1, 2000) as i64;
+        let limit = limit.clamp(1, 50) as i64;
         let mut stmt = self
             .conn
             .prepare(

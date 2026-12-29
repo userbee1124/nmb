@@ -11,7 +11,7 @@ use crate::models::{Track, TrackSource};
 /// Максимум записей в кэше рекомендаций.
 const RECOMMENDATION_CACHE_LIMIT: usize = 12;
 /// Сколько кандидатов тянем с SoundCloud для рекомендаций.
-const RECOMMENDATION_FETCH_LIMIT: usize = 200;
+const RECOMMENDATION_FETCH_LIMIT: usize = 50;
 /// Дефолтный запрос, если истории/сидов ещё нет.
 const DEFAULT_RECOMMENDATION_QUERY: &str = "electronic";
 
@@ -218,7 +218,7 @@ pub fn search_tracks(query: String, limit: usize) -> Result<Vec<Track>, String> 
     if query.is_empty() {
         return Err("Пустой поисковый запрос".to_owned());
     }
-    let limit = limit.clamp(1, 500);
+    let limit = limit.clamp(1, 50);
     let target = format!("scsearch{limit}:{query}");
     let json = run_yt_dlp(&["--flat-playlist", "--no-warnings", "-J", &target])
         .map_err(|err| format!("Ошибка поиска SoundCloud (scsearch): {err}"))?;
@@ -502,7 +502,7 @@ pub fn recommendations(
     Ok(filter_recommendations(
         candidates,
         exclude_keys,
-        limit.clamp(1, 500),
+        limit.clamp(1, 50),
     ))
 }
 

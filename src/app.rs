@@ -41,7 +41,7 @@ const MAX_ARTIST_ONLINE_CACHE: usize = 24;
 /// Максимум закэшированных текстов песен.
 const MAX_LYRICS_CACHE: usize = 64;
 /// Максимум результатов одного онлайн-поиска.
-const MAX_SEARCH_RESULTS: usize = 200;
+const MAX_SEARCH_RESULTS: usize = 50;
 /// Максимум записей в LRU-кэше онлайн-результатов поиска.
 const SEARCH_CACHE_LIMIT: usize = 32;
 /// TTL кэша онлайн-результатов поиска (fallback без SQLite).
@@ -6134,10 +6134,10 @@ impl MusicApp {
         ) {
             let mut searched_in_db = false;
             if let Some(db) = self.db.as_ref() {
-                match db.search_tracks_fts(query, 1000) {
+                match db.search_tracks_fts(query, 50) {
                     Ok(tracks) => {
                         for (index, track) in tracks.into_iter().enumerate() {
-                            let score = (1000_i64 - index as i64).max(1) as i32;
+                            let score = (50_i64 - index as i64).max(1) as i32;
                             if use_song_dedup
                                 && !seen.insert(soundcloud::track_dedup_key(&track))
                             {
