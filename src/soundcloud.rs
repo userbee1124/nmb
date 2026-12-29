@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-use crate::models::{Track, TrackSource};
+use crate::models::{CommunityPlaylist, PlaylistSource, Track, TrackSource};
+
+const SOUNDCLOUD_CLIENT_ID_HTML_URL: &str = "https://soundcloud.com/";
+const SOUNDCLOUD_PLAYLIST_SEARCH_URL: &str =
+    "https://api-v2.soundcloud.com/search/playlists";
 
 /// Максимум записей в кэше рекомендаций.
 const RECOMMENDATION_CACHE_LIMIT: usize = 12;
@@ -176,21 +180,54 @@ fn extract_thumbnail(value: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn slug_to_title(slug: &str) -> String {
+    slug.replace(['-', '_'], " ").trim().to_owned()
+}
+
+fn soundcloud_url_parts(url: &str) -> (Option<String>, Option<String>) {
+    let without_scheme = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or(url.trim());
+    let (_, rest) = without_scheme.split_once('/').unwrap_or(("", ""));
+    let segments: Vec<&str> = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let author = segments
+        .first()
+        .map(|part| slug_to_title(part))
+        .filter(|text| !text.is_empty());
+    let title = segments
+        .last()
+        .map(|part| slug_to_title(part))
+        .filter(|text| !text.is_empty());
+    (author, title)
+}
+
 fn entry_to_track(entry: &serde_json::Value) -> Option<Track> {
     if !entry.is_object() {
         return None;
     }
     let id = value_stringish(entry, "id")?;
-    let title = value_stringish(entry, "title").unwrap_or_else(|| "Без названия".to_owned());
+    let url = value_stringish(entry, "webpage_url")
+        .or_else(|| value_stringish(entry, "url"))
+        .unwrap_or_default();
+    let (url_author, url_title) = soundcloud_url_parts(&url);
+    let title = value_stringish(entry, "title")
+        .or(url_title)
+        .unwrap_or_else(|| "Без названия".to_owned());
     let artist = value_stringish(entry, "artist")
         .or_else(|| value_stringish(entry, "uploader"))
+        .or(url_author)
         .unwrap_or_else(|| "SoundCloud".to_owned());
     let duration_secs = value_duration(entry)
         .map(|duration| duration.round() as u32)
         .unwrap_or(0);
-    let url = value_stringish(entry, "webpage_url")
-        .or_else(|| value_stringish(entry, "url"))
-        .unwrap_or_default();
 
     Some(Track {
         title,
@@ -224,6 +261,207 @@ pub fn search_tracks(query: String, limit: usize) -> Result<Vec<Track>, String> 
         .map_err(|err| format!("Ошибка поиска SoundCloud (scsearch): {err}"))?;
     let mut tracks =
         parse_tracks(&json).map_err(|err| format!("Ошибка поиска SoundCloud (scsearch): {err}"))?;
+    tracks.truncate(limit);
+    Ok(tracks)
+}
+
+fn http_get_text(url: &str) -> Result<String, String> {
+    if let Ok(output) = Command::new("curl")
+        .args(["-fsSL", "--max-time", "15", "-A", "Mozilla/5.0", url])
+        .output()
+    {
+        if output.status.success() && !output.stdout.is_empty() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+    }
+    if let Ok(output) = Command::new("wget")
+        .args([
+            "-q",
+            "-O",
+            "-",
+            "--timeout=15",
+            "--user-agent=Mozilla/5.0",
+            url,
+        ])
+        .output()
+    {
+        if output.status.success() && !output.stdout.is_empty() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+    }
+    Err(format!("Не удалось получить ответ SoundCloud: {url}"))
+}
+
+fn extract_client_id(html: &str) -> Option<String> {
+    let marker = "window.__sc_hydration";
+    let start = html.find(marker)?;
+    let rest = &html[start..];
+    let eq = rest.find('=')?;
+    let json_start = rest[eq + 1..].trim_start();
+    let end = json_start.find("];")?;
+    let value: serde_json::Value = serde_json::from_str(&json_start[..=end]).ok()?;
+    for item in value.as_array()? {
+        if item.get("hydratable").and_then(serde_json::Value::as_str) != Some("apiClient") {
+            continue;
+        }
+        return item
+            .get("data")?
+            .get("id")?
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+fn encode_query_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn value_u64ish(value: &serde_json::Value, key: &str) -> Option<u64> {
+    let raw = value.get(key)?;
+    if let Some(number) = raw.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = raw.as_i64() {
+        return (number >= 0).then_some(number as u64);
+    }
+    raw.as_str()?.trim().parse::<u64>().ok()
+}
+
+fn push_unique_cover(covers: &mut Vec<String>, url: Option<String>) {
+    if covers.len() >= 4 {
+        return;
+    }
+    let Some(url) = url else {
+        return;
+    };
+    let url = url.trim();
+    if url.is_empty() || covers.iter().any(|existing| existing == url) {
+        return;
+    }
+    covers.push(url.to_owned());
+}
+
+fn parse_community_playlists(
+    json: &str,
+    limit: usize,
+) -> Result<Vec<CommunityPlaylist>, String> {
+    let response: serde_json::Value = serde_json::from_str(json)
+        .map_err(|err| format!("Не удалось разобрать ответ SoundCloud: {err}"))?;
+    let Some(entries) = response.get("collection").and_then(serde_json::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut playlists = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if !entry.is_object() {
+            continue;
+        }
+        let Some(id) = value_stringish(entry, "id") else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(url) = value_stringish(entry, "permalink_url") else {
+            continue;
+        };
+        let title =
+            value_stringish(entry, "title").unwrap_or_else(|| "Playlist".to_owned());
+        let author = entry
+            .get("user")
+            .and_then(|user| {
+                value_stringish(user, "username")
+                    .or_else(|| value_stringish(user, "full_name"))
+            })
+            .unwrap_or_else(|| "SoundCloud".to_owned());
+        let mut cover_urls = Vec::new();
+        push_unique_cover(
+            &mut cover_urls,
+            value_stringish(entry, "artwork_url"),
+        );
+        if let Some(tracks) = entry.get("tracks").and_then(serde_json::Value::as_array) {
+            for track in tracks {
+                if cover_urls.len() >= 4 {
+                    break;
+                }
+                push_unique_cover(
+                    &mut cover_urls,
+                    value_stringish(track, "artwork_url"),
+                );
+            }
+        }
+        playlists.push(CommunityPlaylist {
+            id,
+            title,
+            author,
+            source: PlaylistSource::SoundCloud,
+            url,
+            track_count: value_u64ish(entry, "track_count"),
+            views: value_u64ish(entry, "playback_count"),
+            cover_urls,
+        });
+        if playlists.len() >= limit {
+            break;
+        }
+    }
+    Ok(playlists)
+}
+
+/// Ищет публичные плейлисты SoundCloud через публичный API и обложки треков.
+pub fn community_playlists(
+    query: &str,
+    limit: usize,
+) -> Result<Vec<CommunityPlaylist>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Пустой поисковый запрос".to_owned());
+    }
+    let limit = limit.clamp(1, 16);
+    let html = http_get_text(SOUNDCLOUD_CLIENT_ID_HTML_URL)
+        .map_err(|err| format!("Ошибка SoundCloud: {err}"))?;
+    let client_id = extract_client_id(&html)
+        .ok_or_else(|| "SoundCloud: не удалось получить client_id".to_owned())?;
+    let url = format!(
+        "{SOUNDCLOUD_PLAYLIST_SEARCH_URL}?q={}&limit={limit}&client_id={}",
+        encode_query_component(query),
+        encode_query_component(&client_id)
+    );
+    let json = http_get_text(&url)
+        .map_err(|err| format!("Ошибка поиска плейлистов SoundCloud: {err}"))?;
+    parse_community_playlists(&json, limit)
+        .map_err(|err| format!("Ошибка разбора плейлистов SoundCloud: {err}"))
+}
+
+/// Лениво загружает список треков внешнего плейлиста SoundCloud.
+pub fn fetch_playlist_tracks(url: &str, limit: usize) -> Result<Vec<Track>, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Не указана ссылка на плейлист".to_owned());
+    }
+    let limit = limit.clamp(1, 100);
+    let end = limit.to_string();
+    let json = run_yt_dlp(&[
+        "--flat-playlist",
+        "--no-warnings",
+        "--playlist-end",
+        end.as_str(),
+        "-J",
+        url,
+    ])
+    .map_err(|err| format!("Не удалось загрузить плейлист SoundCloud: {err}"))?;
+    let mut tracks = parse_tracks(&json)
+        .map_err(|err| format!("Не удалось разобрать плейлист SoundCloud: {err}"))?;
     tracks.truncate(limit);
     Ok(tracks)
 }
@@ -537,6 +775,48 @@ mod tests {
             _ => panic!("неожиданный источник трека"),
         }
         assert_eq!(tracks[1].duration_secs, 13);
+    }
+
+    #[test]
+    fn extracts_client_id_and_parses_community_playlists() {
+        let html = r#"<html><script>window.__sc_hydration = [{"hydratable":"geoip","data":{}},{"hydratable":"apiClient","data":{"id":"cid123","isExpiring":true}}];</script></html>"#;
+        assert_eq!(extract_client_id(html).as_deref(), Some("cid123"));
+
+        let api_json = r#"{
+            "collection": [
+                {
+                    "id": 77,
+                    "title": "Set",
+                    "permalink_url": "https://soundcloud.com/user/sets/set",
+                    "track_count": 4,
+                    "playback_count": 123,
+                    "artwork_url": "https://i1.sndcdn.com/artworks-a-large.jpg",
+                    "user": {"username": "Author"},
+                    "tracks": [
+                        {"artwork_url": "https://i1.sndcdn.com/artworks-b-large.jpg"},
+                        {"artwork_url": "https://i1.sndcdn.com/artworks-c-large.jpg"},
+                        {"artwork_url": "https://i1.sndcdn.com/artworks-d-large.jpg"},
+                        {"artwork_url": "https://i1.sndcdn.com/artworks-e-large.jpg"}
+                    ]
+                }
+            ]
+        }"#;
+        let playlists = parse_community_playlists(api_json, 12).unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "77");
+        assert_eq!(playlists[0].author, "Author");
+        assert_eq!(playlists[0].source, PlaylistSource::SoundCloud);
+        assert_eq!(playlists[0].track_count, Some(4));
+        assert_eq!(playlists[0].views, Some(123));
+        assert_eq!(playlists[0].cover_urls.len(), 4);
+
+        let flat_json = r#"{"entries":[
+            {"id":"42","url":"https://soundcloud.com/some-user/my-cool-track"}
+        ]}"#;
+        let tracks = parse_tracks(flat_json).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "my cool track");
+        assert_eq!(tracks[0].artist, "some user");
     }
 
     #[test]

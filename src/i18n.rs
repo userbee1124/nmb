@@ -215,6 +215,10 @@ pub struct Strings {
     pub listen_again: &'static str,
     /// Полка давно не проигрывавшихся треков на Home.
     pub long_time_no_see: &'static str,
+    /// Полка публичных плейлистов сообщества на Home.
+    pub community_playlists: &'static str,
+    /// Текст, когда плейлисты сообщества не найдены.
+    pub no_community_playlists: &'static str,
     /// Кнопка очистки строки поиска.
     pub clear_search: &'static str,
     /// Секция настроек «Внешний вид».
@@ -459,6 +463,8 @@ static EN: Strings = Strings {
     recommendations: "Recommended",
     listen_again: "Listen Again",
     long_time_no_see: "Long Time No See",
+    community_playlists: "Community Playlists",
+    no_community_playlists: "No community playlists",
     clear_search: "Clear",
     appearance: "Appearance",
     sidebar: "Sidebar",
@@ -662,6 +668,8 @@ static RU: Strings = Strings {
     recommendations: "Рекомендации",
     listen_again: "Послушать снова",
     long_time_no_see: "Давно не слушали",
+    community_playlists: "Плейлисты сообщества",
+    no_community_playlists: "Плейлисты сообщества не найдены",
     clear_search: "Очистить",
     appearance: "Внешний вид",
     sidebar: "Боковая панель",
@@ -782,6 +790,8 @@ mod tests {
             assert!(!t.recommendations.is_empty());
             assert!(!t.listen_again.is_empty());
             assert!(!t.long_time_no_see.is_empty());
+            assert!(!t.community_playlists.is_empty());
+            assert!(!t.no_community_playlists.is_empty());
             assert!(!t.clear_search.is_empty());
             assert!(!t.appearance.is_empty());
             assert!(!t.sidebar.is_empty());

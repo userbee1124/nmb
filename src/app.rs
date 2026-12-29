@@ -26,7 +26,9 @@ use crate::db;
 use crate::i18n::{self, Language};
 use crate::lyrics;
 use crate::media_keys::{self, MediaCommand, MediaControlsManager, PlaybackState};
-use crate::models::{format_time, PlayerState, Tab, Track, TrackSource};
+use crate::models::{
+    format_time, CommunityPlaylist, PlaylistSource, PlayerState, Tab, Track, TrackSource,
+};
 use crate::soundcloud;
 use crate::storage::{self, Playlist};
 use crate::theme::Theme;
@@ -49,6 +51,11 @@ const HOME_SHELF_LONG_AGO_SECS: i64 = 7 * 24 * 60 * 60;
 const HOME_SHELF_CARD_W: f32 = 132.0;
 const HOME_SHELF_CARD_H: f32 = 176.0;
 const HOME_SHELF_COVER: f32 = 116.0;
+/// Запрос и лимиты полки Community Playlists.
+const COMMUNITY_QUERY: &str = "music mix";
+const COMMUNITY_FETCH_LIMIT: usize = 12;
+const COMMUNITY_SHELF_LIMIT: usize = 12;
+const COMMUNITY_PLAYLIST_TRACK_LIMIT: usize = 100;
 /// Максимум записей в LRU-кэше онлайн-результатов поиска.
 const SEARCH_CACHE_LIMIT: usize = 32;
 /// TTL кэша онлайн-результатов поиска (fallback без SQLite).
@@ -620,6 +627,21 @@ pub struct MusicApp {
     home_shelves_filter: Option<HomeSourceFilter>,
     home_shelves_revision: u64,
     home_history_revision: u64,
+    community_playlists: Vec<CommunityPlaylist>,
+    community_playlists_loading: bool,
+    community_playlists_loaded: bool,
+    community_playlists_error: Option<String>,
+    community_playlists_request_id: u64,
+    community_playlists_tx: Sender<(u64, Result<Vec<CommunityPlaylist>, String>)>,
+    community_playlists_rx: Receiver<(u64, Result<Vec<CommunityPlaylist>, String>)>,
+    active_community_playlist: Option<CommunityPlaylist>,
+    community_playlist_tracks: Vec<Track>,
+    community_playlist_tracks_loading: bool,
+    community_playlist_tracks_error: Option<String>,
+    community_playlist_tracks_key: Option<String>,
+    community_playlist_tracks_request_id: u64,
+    community_playlist_tracks_tx: Sender<(u64, Result<Vec<Track>, String>)>,
+    community_playlist_tracks_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
 
     // --- Онлайн-данные артиста ---
     artist_online_cache: HashMap<String, ArtistOnlineData>,
@@ -712,6 +734,8 @@ impl MusicApp {
         let (home_yt_search_tx, home_yt_search_rx) = mpsc::channel();
         let (home_recs_tx, home_recs_rx) = mpsc::channel();
         let (home_yt_recs_tx, home_yt_recs_rx) = mpsc::channel();
+        let (community_playlists_tx, community_playlists_rx) = mpsc::channel();
+        let (community_playlist_tracks_tx, community_playlist_tracks_rx) = mpsc::channel();
         let (local_scan_tx, local_scan_rx) = mpsc::channel();
         let (cover_tx, cover_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
@@ -896,6 +920,21 @@ impl MusicApp {
             home_shelves_filter: None,
             home_shelves_revision: 0,
             home_history_revision: 0,
+            community_playlists: Vec::new(),
+            community_playlists_loading: false,
+            community_playlists_loaded: false,
+            community_playlists_error: None,
+            community_playlists_request_id: 0,
+            community_playlists_tx,
+            community_playlists_rx,
+            active_community_playlist: None,
+            community_playlist_tracks: Vec::new(),
+            community_playlist_tracks_loading: false,
+            community_playlist_tracks_error: None,
+            community_playlist_tracks_key: None,
+            community_playlist_tracks_request_id: 0,
+            community_playlist_tracks_tx,
+            community_playlist_tracks_rx,
             yt_input: String::new(),
             yt_results: Vec::new(),
             yt_related: Vec::new(),
@@ -1310,6 +1349,8 @@ impl MusicApp {
                 self.active_artist = None;
                 self.artist_status = None;
                 self.artist_online_error = None;
+            } else if self.active_community_playlist.is_some() {
+                self.active_community_playlist = None;
             } else if self.playlist_add_track.is_some() {
                 self.playlist_add_track = None;
             } else if self.right_panel_open {
@@ -1900,7 +1941,9 @@ impl MusicApp {
         match self.player.active_tab {
             Tab::Library => self.local_tracks.clone(),
             Tab::Home => {
-                if self.home_input.trim().is_empty() {
+                if self.active_community_playlist.is_some() {
+                    self.community_playlist_tracks.clone()
+                } else if self.home_input.trim().is_empty() {
                     self.home_recommendations.clone()
                 } else {
                     self.home_results.clone()
@@ -2233,6 +2276,7 @@ impl MusicApp {
         self.active_artist = None;
         self.artist_status = None;
         self.artist_online_error = None;
+        self.active_community_playlist = None;
     }
 
     fn yt_cookies(&self) -> youtube::YtDlpCookies {
@@ -2572,7 +2616,9 @@ impl MusicApp {
         // 2. Следующий трек из активного списка вкладки.
         let active_tracks = match self.player.active_tab {
             Tab::Library => Some(self.local_tracks.clone()),
-            Tab::Home => Some(if self.home_input.trim().is_empty() {
+            Tab::Home => Some(if self.active_community_playlist.is_some() {
+                self.community_playlist_tracks.clone()
+            } else if self.home_input.trim().is_empty() {
                 self.home_recommendations.clone()
             } else {
                 self.home_results.clone()
@@ -3962,6 +4008,10 @@ impl MusicApp {
                     self.artist_page_ui(ui);
                     return;
                 }
+                if self.active_community_playlist.is_some() {
+                    self.community_playlist_page_ui(ui);
+                    return;
+                }
                 let tab = self.player.active_tab;
                 let mut sidebar_toggle_clicked = false;
                 ui.allocate_ui_with_layout(
@@ -4578,6 +4628,213 @@ impl MusicApp {
                         }
                     });
             });
+    }
+
+    /// Экран внешнего плейлиста сообщества: ленивая загрузка треков и действия.
+    fn community_playlist_page_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(playlist) = self.active_community_playlist.clone() else {
+            return;
+        };
+        let theme = self.theme.clone();
+        let language = self.config.language;
+        let t = i18n::tr(language);
+        let loading = self.community_playlist_tracks_loading;
+        let error = self.community_playlist_tracks_error.clone();
+        let cache_dir = self.config.cache_dir();
+        let current_source = self.current_track().map(|track| track.source.clone());
+        let is_playing = self.player.is_playing;
+        let mut back_clicked = false;
+        let mut retry_clicked = false;
+        let mut play_all_clicked = false;
+        let mut actions = RowActions::default();
+        let mut cover_loader = PlaylistCoverLoader {
+            cache_dir: &cache_dir,
+            art_cache: &self.art_cache,
+            art_pending: &mut self.art_pending,
+            art_req_tx: &self.art_req_tx,
+            art_requests_this_frame: &mut self.art_requests_this_frame,
+        };
+        let covers = community_cover_textures(&playlist, &mut cover_loader);
+        let tracks = &self.community_playlist_tracks;
+        let count = playlist
+            .track_count
+            .or_else(|| (!tracks.is_empty()).then_some(tracks.len() as u64));
+
+        ScrollArea::vertical()
+            .id_salt("community_playlist_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                let back = Button::new(
+                    RichText::new(t.back)
+                        .size(13.0)
+                        .color(theme.text_muted),
+                )
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(theme.radius_sm()));
+                if ui.add(back).clicked() {
+                    back_clicked = true;
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let cover_size = 96.0_f32;
+                    let (cover_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(cover_size, cover_size),
+                        Sense::hover(),
+                    );
+                    paint_community_collage(
+                        ui,
+                        cover_rect,
+                        &covers,
+                        &theme,
+                        &artist_initials(&playlist.title),
+                    );
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&playlist.title)
+                                    .size(22.0)
+                                    .strong()
+                                    .color(theme.text_primary),
+                            )
+                            .selectable(false)
+                            .truncate(),
+                        );
+                        let source_label = match playlist.source {
+                            PlaylistSource::YouTube => t.tab_youtube,
+                            PlaylistSource::SoundCloud => t.tab_soundcloud,
+                        };
+                        let mut meta = if playlist.author.trim().is_empty() {
+                            source_label.to_owned()
+                        } else {
+                            format!("{} · {}", playlist.author.trim(), source_label)
+                        };
+                        if let Some(count) = count {
+                            meta.push_str(&format!(
+                                " · {}",
+                                t.tracks_count.replace("{count}", &count.to_string())
+                            ));
+                        }
+                        ui.add(
+                            Label::new(
+                                RichText::new(meta)
+                                    .size(12.5)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                        let play_all_button = Button::new(
+                            RichText::new(t.play_all)
+                                .size(13.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme.accent)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui
+                            .add_enabled(!tracks.is_empty(), play_all_button)
+                            .clicked()
+                        {
+                            play_all_clicked = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                if loading && tracks.is_empty() {
+                    ui.add(
+                        Label::new(
+                            RichText::new(t.loading_online_tracks)
+                                .size(13.0)
+                                .color(theme.text_muted),
+                        )
+                        .selectable(false),
+                    );
+                } else if let Some(message) = error.as_deref().filter(|_| tracks.is_empty()) {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(short_error_message(message))
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                        let retry = Button::new(
+                            RichText::new(t.retry)
+                                .size(12.5)
+                                .color(theme.accent),
+                        )
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(theme.radius_sm()));
+                        if ui.add(retry).clicked() {
+                            retry_clicked = true;
+                        }
+                    });
+                } else if tracks.is_empty() {
+                    empty_state(ui, t.playlist_empty);
+                } else {
+                    ui.separator();
+                    ui.add_space(4.0);
+                    actions = render_track_list_rows(
+                        ui,
+                        &theme,
+                        language,
+                        &mut cover_loader,
+                        tracks,
+                        current_source.as_ref(),
+                        is_playing,
+                    );
+                }
+            });
+
+        if back_clicked {
+            self.active_community_playlist = None;
+            return;
+        }
+        if retry_clicked {
+            self.load_community_playlist_tracks(&playlist, true);
+            return;
+        }
+        if play_all_clicked {
+            let tracks = self.community_playlist_tracks.clone();
+            if !tracks.is_empty() {
+                self.playlist_playback_id = None;
+                self.play_track_from_vec(tracks, 0);
+            }
+            return;
+        }
+        if let Some(artist) = actions.artist {
+            self.open_artist(artist, ui.ctx());
+            return;
+        }
+        if let Some(index) = actions.remove_from_cache {
+            if let Some(track) = self.community_playlist_tracks.get(index).cloned() {
+                let status = self.remove_cached_track(&track);
+                self.playlist_status = Some(status);
+            }
+        } else if let Some(index) = actions.add_to_playlist {
+            if let Some(track) = self.community_playlist_tracks.get(index).cloned() {
+                self.playlist_add_track = Some(track);
+            }
+        } else if let Some(index) = actions.like {
+            if let Some(track) = self.community_playlist_tracks.get(index).cloned() {
+                self.toggle_liked_track(&track);
+            }
+        } else if let Some(index) = actions.queue {
+            if let Some(track) = self.community_playlist_tracks.get(index).cloned() {
+                if !self.queue.iter().any(|item| item.source == track.source) {
+                    self.queue.push(track);
+                }
+                self.queue_status = Some(t.status_added_to_queue.to_owned());
+            }
+        } else if let Some(index) = actions.play {
+            let tracks = self.community_playlist_tracks.clone();
+            self.playlist_playback_id = None;
+            self.play_track_from_vec(tracks, index);
+        }
     }
 
     /// Страница артиста: шапка, фильтр источников, локальные и онлайн-треки.
@@ -5846,6 +6103,210 @@ impl MusicApp {
         self.home_long_time_no_see = long_time_no_see;
     }
 
+    fn start_community_playlists(&mut self, force: bool) {
+        if self.community_playlists_loading && !force {
+            return;
+        }
+        self.community_playlists_request_id =
+            self.community_playlists_request_id.wrapping_add(1);
+        let request_id = self.community_playlists_request_id;
+        self.community_playlists_loading = true;
+        self.community_playlists_error = None;
+        let cookies = self.yt_cookies();
+        let tx = self.community_playlists_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let mut combined = Vec::new();
+            let mut errors = Vec::new();
+            match youtube::community_playlists(COMMUNITY_QUERY, COMMUNITY_FETCH_LIMIT, &cookies)
+            {
+                Ok(playlists) => combined.extend(playlists),
+                Err(err) => errors.push(err),
+            }
+            match soundcloud::community_playlists(COMMUNITY_QUERY, COMMUNITY_FETCH_LIMIT) {
+                Ok(playlists) => combined.extend(playlists),
+                Err(err) => errors.push(err),
+            }
+            let result = if combined.is_empty() && !errors.is_empty() {
+                Err(errors.join(" | "))
+            } else {
+                Ok(combined)
+            };
+            let _ = tx.send((request_id, result));
+            repaint.request_repaint();
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn ensure_community_playlists(&mut self) {
+        if !self.community_playlists_loaded && !self.community_playlists_loading {
+            self.start_community_playlists(false);
+        }
+    }
+
+    fn drain_community_playlists(&mut self, ctx: &egui::Context) {
+        let mut received = false;
+        while let Ok((request_id, result)) = self.community_playlists_rx.try_recv() {
+            if request_id != self.community_playlists_request_id {
+                continue;
+            }
+            received = true;
+            self.community_playlists_loading = false;
+            self.community_playlists_loaded = true;
+            match result {
+                Ok(playlists) => {
+                    self.community_playlists = playlists;
+                    self.community_playlists_error = None;
+                }
+                Err(err) => {
+                    self.community_playlists_error = Some(err);
+                }
+            }
+        }
+        if received {
+            ctx.request_repaint();
+        }
+    }
+
+    fn visible_community_playlists(&self) -> Vec<CommunityPlaylist> {
+        let filter = self.config.home_source_filter;
+        match filter {
+            HomeSourceFilter::Local => Vec::new(),
+            HomeSourceFilter::YouTube => self
+                .community_playlists
+                .iter()
+                .filter(|playlist| playlist.source == PlaylistSource::YouTube)
+                .take(COMMUNITY_SHELF_LIMIT)
+                .cloned()
+                .collect(),
+            HomeSourceFilter::SoundCloud => self
+                .community_playlists
+                .iter()
+                .filter(|playlist| playlist.source == PlaylistSource::SoundCloud)
+                .take(COMMUNITY_SHELF_LIMIT)
+                .cloned()
+                .collect(),
+            HomeSourceFilter::All => {
+                let yt: Vec<&CommunityPlaylist> = self
+                    .community_playlists
+                    .iter()
+                    .filter(|playlist| playlist.source == PlaylistSource::YouTube)
+                    .collect();
+                let sc: Vec<&CommunityPlaylist> = self
+                    .community_playlists
+                    .iter()
+                    .filter(|playlist| playlist.source == PlaylistSource::SoundCloud)
+                    .collect();
+                let mut merged = Vec::new();
+                let mut yt_index = 0;
+                let mut sc_index = 0;
+                while merged.len() < COMMUNITY_SHELF_LIMIT
+                    && (yt_index < yt.len() || sc_index < sc.len())
+                {
+                    if let Some(playlist) = yt.get(yt_index) {
+                        merged.push((*playlist).clone());
+                        yt_index += 1;
+                    }
+                    if merged.len() >= COMMUNITY_SHELF_LIMIT {
+                        break;
+                    }
+                    if let Some(playlist) = sc.get(sc_index) {
+                        merged.push((*playlist).clone());
+                        sc_index += 1;
+                    }
+                }
+                merged
+            }
+        }
+    }
+
+    fn open_community_playlist(&mut self, playlist: CommunityPlaylist, ctx: &egui::Context) {
+        let key = community_playlist_key(&playlist);
+        let changed = self.community_playlist_tracks_key.as_deref() != Some(key.as_str());
+        self.active_community_playlist = Some(playlist.clone());
+        self.active_artist = None;
+        self.now_playing_open = false;
+        self.lyrics_copy_notice = None;
+        if changed {
+            self.community_playlist_tracks.clear();
+            self.community_playlist_tracks_error = None;
+            self.community_playlist_tracks_loading = false;
+            self.community_playlist_tracks_key = Some(key);
+        }
+        self.load_community_playlist_tracks(&playlist, false);
+        ctx.request_repaint();
+    }
+
+    fn load_community_playlist_tracks(&mut self, playlist: &CommunityPlaylist, force: bool) {
+        let key = community_playlist_key(playlist);
+        if self.community_playlist_tracks_key.as_deref() != Some(key.as_str()) {
+            self.community_playlist_tracks_key = Some(key);
+            self.community_playlist_tracks.clear();
+            self.community_playlist_tracks_error = None;
+            self.community_playlist_tracks_loading = false;
+        }
+        if self.community_playlist_tracks_loading {
+            return;
+        }
+        if !force
+            && (!self.community_playlist_tracks.is_empty()
+                || self.community_playlist_tracks_error.is_some())
+        {
+            return;
+        }
+        if force {
+            self.community_playlist_tracks.clear();
+        }
+        self.community_playlist_tracks_request_id =
+            self.community_playlist_tracks_request_id.wrapping_add(1);
+        let request_id = self.community_playlist_tracks_request_id;
+        self.community_playlist_tracks_loading = true;
+        self.community_playlist_tracks_error = None;
+        let url = playlist.url.clone();
+        let source = playlist.source;
+        let cookies = self.yt_cookies();
+        let tx = self.community_playlist_tracks_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result = match source {
+                PlaylistSource::YouTube => youtube::fetch_playlist_tracks(
+                    &url,
+                    COMMUNITY_PLAYLIST_TRACK_LIMIT,
+                    &cookies,
+                ),
+                PlaylistSource::SoundCloud => {
+                    soundcloud::fetch_playlist_tracks(&url, COMMUNITY_PLAYLIST_TRACK_LIMIT)
+                }
+            };
+            let _ = tx.send((request_id, result));
+            repaint.request_repaint();
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn drain_community_playlist_tracks(&mut self, ctx: &egui::Context) {
+        let mut received = false;
+        while let Ok((request_id, result)) = self.community_playlist_tracks_rx.try_recv() {
+            if request_id != self.community_playlist_tracks_request_id {
+                continue;
+            }
+            received = true;
+            self.community_playlist_tracks_loading = false;
+            match result {
+                Ok(tracks) => {
+                    self.community_playlist_tracks = tracks;
+                    self.community_playlist_tracks_error = None;
+                }
+                Err(err) => {
+                    self.community_playlist_tracks_error = Some(err);
+                }
+            }
+        }
+        if received {
+            ctx.request_repaint();
+        }
+    }
+
     fn reset_home_search(&mut self) {
         self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
         self.home_search_deadline = None;
@@ -6591,6 +7052,7 @@ impl MusicApp {
                 self.start_home_recommendations(true);
                 self.start_home_youtube_recommendations(true);
                 self.home_shelves_filter = None;
+                self.start_community_playlists(true);
             } else {
                 let query = self.home_input.clone();
                 self.record_search_history(&query);
@@ -6604,6 +7066,9 @@ impl MusicApp {
         let showing_recommendations = self.home_input.trim().is_empty();
         if showing_recommendations {
             self.ensure_home_shelves();
+            if source_filter != HomeSourceFilter::Local {
+                self.ensure_community_playlists();
+            }
         }
         let query = normalize_search_query(&self.home_input);
         let recent_history = if showing_recommendations {
@@ -6782,6 +7247,18 @@ impl MusicApp {
         let yt_tracks = &self.home_yt_recommendations;
         let listen_again_tracks = &self.home_listen_again;
         let long_time_tracks = &self.home_long_time_no_see;
+        let community_visible = if showing_recommendations
+            && source_filter != HomeSourceFilter::Local
+        {
+            self.visible_community_playlists()
+        } else {
+            Vec::new()
+        };
+        let community_loading = self.community_playlists_loading;
+        let community_loaded = self.community_playlists_loaded;
+        let community_error = self.community_playlists_error.clone();
+        let mut community_retry = false;
+        let mut community_open: Option<CommunityPlaylist> = None;
         let show_source_badge = source_filter == HomeSourceFilter::All;
         let sc_search_error = self.home_sc_error.clone();
         let yt_search_error = self.home_yt_error.clone();
@@ -6828,6 +7305,24 @@ impl MusicApp {
                             long_time_tracks,
                             current_source.as_ref(),
                         );
+                        ui.add_space(14.0);
+                    }
+                    if showing_recommendations && source_filter != HomeSourceFilter::Local {
+                        let (retry, open) = render_community_shelf(
+                            ui,
+                            &shelf_theme,
+                            language,
+                            &mut cover_loader,
+                            t.community_playlists,
+                            &community_visible,
+                            community_loading,
+                            community_loaded,
+                            community_error.as_deref(),
+                        );
+                        community_retry = retry;
+                        if open.is_some() {
+                            community_open = open;
+                        }
                         ui.add_space(14.0);
                     }
                     ui.add(
@@ -7028,6 +7523,12 @@ impl MusicApp {
         self.dispatch_home_row_actions(ui.ctx(), sc_actions, HomeListKind::SoundCloudRecs);
         self.dispatch_home_row_actions(ui.ctx(), yt_actions, HomeListKind::YouTubeRecs);
         self.dispatch_home_row_actions(ui.ctx(), search_actions, HomeListKind::Search);
+        if community_retry {
+            self.start_community_playlists(true);
+        }
+        if let Some(playlist) = community_open {
+            self.open_community_playlist(playlist, ui.ctx());
+        }
     }
 
     fn queue_tab_ui(&mut self, ui: &mut egui::Ui) {
@@ -10028,19 +10529,8 @@ fn render_soundcloud_rows(
     )
 }
 
-/// Горизонтальная полка Home: заголовок, стрелки прокрутки и карточки.
-#[allow(clippy::too_many_arguments)]
-fn render_home_shelf(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    language: Language,
-    cover_loader: &mut PlaylistCoverLoader<'_>,
-    shelf_id: &str,
-    title: &str,
-    tracks: &[Track],
-    current_source: Option<&TrackSource>,
-) -> RowActions {
-    let mut actions = RowActions::default();
+/// Шапка горизонтальной полки Home: заголовок и стрелки прокрутки.
+fn home_shelf_header(ui: &mut egui::Ui, theme: &Theme, title: &str) -> f32 {
     let mut scroll_delta = 0.0_f32;
     let step = (HOME_SHELF_CARD_W + 8.0) * 2.0;
     ui.horizontal(|ui| {
@@ -10089,6 +10579,23 @@ fn render_home_shelf(
         });
     });
     ui.add_space(4.0);
+    scroll_delta
+}
+
+/// Горизонтальная полка Home: заголовок, стрелки прокрутки и карточки.
+#[allow(clippy::too_many_arguments)]
+fn render_home_shelf(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    shelf_id: &str,
+    title: &str,
+    tracks: &[Track],
+    current_source: Option<&TrackSource>,
+) -> RowActions {
+    let mut actions = RowActions::default();
+    let scroll_delta = home_shelf_header(ui, theme, title);
 
     let len = tracks.len();
     ScrollArea::horizontal()
@@ -10304,6 +10811,346 @@ fn draw_home_shelf_card(
         actions.play = Some(index);
     }
     actions
+}
+
+fn community_playlist_key(playlist: &CommunityPlaylist) -> String {
+    let source = match playlist.source {
+        PlaylistSource::YouTube => "yt",
+        PlaylistSource::SoundCloud => "sc",
+    };
+    format!("{source}:{}", playlist.id)
+}
+
+fn community_cover_track(playlist: &CommunityPlaylist, index: usize, url: &str) -> Track {
+    let id = format!("pl_{}_{index}", playlist.id);
+    let source = match playlist.source {
+        PlaylistSource::YouTube => TrackSource::YouTube(id),
+        PlaylistSource::SoundCloud => TrackSource::SoundCloud {
+            id,
+            url: String::new(),
+        },
+    };
+    Track {
+        title: playlist.title.clone(),
+        artist: playlist.author.clone(),
+        album: String::new(),
+        duration_secs: 0,
+        source,
+        cover_art: None,
+        cover_url: Some(url.to_owned()),
+    }
+}
+
+fn community_cover_textures(
+    playlist: &CommunityPlaylist,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+) -> Vec<Option<TextureHandle>> {
+    playlist
+        .cover_urls
+        .iter()
+        .take(4)
+        .enumerate()
+        .map(|(index, url)| {
+            if url.trim().is_empty() {
+                return None;
+            }
+            let track = community_cover_track(playlist, index, url);
+            cover_loader.cover_for(&track)
+        })
+        .collect()
+}
+
+/// Рисует обложку-коллаж 2×2 из готовых GPU-текстур без склейки на CPU.
+fn paint_community_collage(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    textures: &[Option<TextureHandle>],
+    theme: &Theme,
+    placeholder: &str,
+) {
+    let radius = theme.radius_sm();
+    let outer_rounding = Rounding::same(radius);
+    if textures.len() >= 4 {
+        let half_w = rect.width() * 0.5;
+        let half_h = rect.height() * 0.5;
+        let cells = [
+            (
+                egui::Rect::from_min_size(rect.min, egui::vec2(half_w, half_h)),
+                Rounding {
+                    nw: radius,
+                    ne: 0.0,
+                    sw: 0.0,
+                    se: 0.0,
+                },
+            ),
+            (
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + half_w, rect.top()),
+                    egui::vec2(rect.width() - half_w, half_h),
+                ),
+                Rounding {
+                    nw: 0.0,
+                    ne: radius,
+                    sw: 0.0,
+                    se: 0.0,
+                },
+            ),
+            (
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), rect.top() + half_h),
+                    egui::vec2(half_w, rect.height() - half_h),
+                ),
+                Rounding {
+                    nw: 0.0,
+                    ne: 0.0,
+                    sw: radius,
+                    se: 0.0,
+                },
+            ),
+            (
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + half_w, rect.top() + half_h),
+                    egui::vec2(rect.width() - half_w, rect.height() - half_h),
+                ),
+                Rounding {
+                    nw: 0.0,
+                    ne: 0.0,
+                    sw: 0.0,
+                    se: radius,
+                },
+            ),
+        ];
+        for (index, (cell_rect, cell_rounding)) in cells.into_iter().enumerate() {
+            if let Some(texture) = textures.get(index).and_then(|item| item.as_ref()) {
+                egui::Image::new(egui::load::SizedTexture::new(
+                    texture.id(),
+                    cell_rect.size(),
+                ))
+                .fit_to_exact_size(cell_rect.size())
+                .rounding(cell_rounding)
+                .paint_at(ui, cell_rect);
+            } else {
+                ui.painter()
+                    .rect_filled(cell_rect, cell_rounding, theme.active());
+            }
+        }
+        ui.painter()
+            .rect_stroke(rect, outer_rounding, Stroke::new(1.0_f32, theme.border()));
+        return;
+    }
+
+    if let Some(texture) = textures.iter().filter_map(|item| item.as_ref()).next() {
+        egui::Image::new(egui::load::SizedTexture::new(texture.id(), rect.size()))
+            .fit_to_exact_size(rect.size())
+            .rounding(outer_rounding)
+            .paint_at(ui, rect);
+        ui.painter()
+            .rect_stroke(rect, outer_rounding, Stroke::new(1.0_f32, theme.border()));
+    } else {
+        ui.painter().rect_filled(rect, outer_rounding, theme.active());
+        ui.painter()
+            .rect_stroke(rect, outer_rounding, Stroke::new(1.0_f32, theme.border()));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            placeholder,
+            FontId::proportional(28.0),
+            theme.text_muted,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_community_playlist_card(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    playlist: &CommunityPlaylist,
+    covers: &[Option<TextureHandle>],
+) -> bool {
+    let t = i18n::tr(language);
+    let card_id = ui.id().with((
+        "community_playlist_card",
+        playlist.source,
+        playlist.id.as_str(),
+    ));
+    let card_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(HOME_SHELF_CARD_W, HOME_SHELF_CARD_H),
+    );
+    let response = ui
+        .interact(card_rect, card_id.with("click"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let fill = if hovered {
+        theme.hover()
+    } else {
+        theme.surface
+    };
+    let border = Stroke::new(1.0_f32, theme.border());
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+        Frame::none()
+            .fill(fill)
+            .stroke(border)
+            .rounding(Rounding::same(theme.radius_md()))
+            .inner_margin(Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(HOME_SHELF_CARD_W - 16.0, HOME_SHELF_CARD_H - 16.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(HOME_SHELF_CARD_W - 16.0);
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 5.0);
+                        let (cover_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(HOME_SHELF_COVER, HOME_SHELF_COVER),
+                            Sense::hover(),
+                        );
+                        paint_community_collage(
+                            ui,
+                            cover_rect,
+                            covers,
+                            theme,
+                            &artist_initials(&playlist.title),
+                        );
+                        ui.add_space(1.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&playlist.title)
+                                    .size(13.0)
+                                    .color(theme.text_primary),
+                            )
+                            .selectable(false)
+                            .truncate(),
+                        );
+                        let source_label = match playlist.source {
+                            PlaylistSource::YouTube => t.tab_youtube,
+                            PlaylistSource::SoundCloud => t.tab_soundcloud,
+                        };
+                        let author = playlist.author.trim();
+                        let mut meta = if author.is_empty() {
+                            source_label.to_owned()
+                        } else {
+                            format!("{author} · {source_label}")
+                        };
+                        if let Some(count) = playlist.track_count {
+                            meta.push_str(&format!(
+                                " · {}",
+                                t.tracks_count.replace("{count}", &count.to_string())
+                            ));
+                        }
+                        ui.add(
+                            Label::new(
+                                RichText::new(meta)
+                                    .size(11.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false)
+                            .truncate(),
+                        );
+                    },
+                );
+            });
+    });
+    ui.advance_cursor_after_rect(card_rect);
+
+    response.context_menu(|ui| {
+        if menu_item(ui, theme, t.copy_url) {
+            if !playlist.url.trim().is_empty() {
+                ui.ctx().copy_text(playlist.url.clone());
+            }
+            ui.close_menu();
+        }
+    });
+    response.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_community_shelf(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    title: &str,
+    playlists: &[CommunityPlaylist],
+    loading: bool,
+    loaded: bool,
+    error: Option<&str>,
+) -> (bool, Option<CommunityPlaylist>) {
+    let t = i18n::tr(language);
+    let mut retry = false;
+    let mut open = None;
+    let scroll_delta = home_shelf_header(ui, theme, title);
+
+    if playlists.is_empty() {
+        if loading || !loaded {
+            ui.add(
+                Label::new(
+                    RichText::new(t.loading_online_tracks)
+                        .size(13.0)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+        } else if let Some(message) = error {
+            ui.horizontal(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(short_error_message(message))
+                            .size(13.0)
+                            .color(theme.text_muted),
+                    )
+                    .selectable(false),
+                );
+                let retry_button = Button::new(
+                    RichText::new(t.retry)
+                        .size(12.5)
+                        .color(theme.accent),
+                )
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(theme.radius_sm()));
+                if ui.add(retry_button).clicked() {
+                    retry = true;
+                }
+            });
+        } else {
+            ui.add(
+                Label::new(
+                    RichText::new(t.no_community_playlists)
+                        .size(13.0)
+                        .color(theme.text_muted),
+                )
+                .selectable(false),
+            );
+        }
+        return (retry, open);
+    }
+
+    ScrollArea::horizontal()
+        .id_salt("home_community_playlists_scroll")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if scroll_delta != 0.0 {
+                ui.scroll_with_delta(egui::vec2(scroll_delta, 0.0));
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for playlist in playlists {
+                    let covers = community_cover_textures(playlist, cover_loader);
+                    if draw_community_playlist_card(
+                        ui,
+                        theme,
+                        language,
+                        playlist,
+                        &covers,
+                    ) {
+                        open = Some(playlist.clone());
+                    }
+                }
+            });
+        });
+    (retry, open)
 }
 
 /// Загрузчик компактных обложек для видимых строк плейлиста (через общий
@@ -10787,6 +11634,8 @@ impl eframe::App for MusicApp {
         let cache_progress_active = self.drain_cache_progress(ctx);
         self.drain_sc_events();
         self.drain_home_events(ctx);
+        self.drain_community_playlists(ctx);
+        self.drain_community_playlist_tracks(ctx);
         self.drain_lyrics_events(ctx);
         self.drain_art(ctx);
         self.drain_artist_online(ctx);

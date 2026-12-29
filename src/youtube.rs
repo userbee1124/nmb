@@ -8,11 +8,13 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use crate::models::{Track, TrackSource};
+use crate::models::{CommunityPlaylist, PlaylistSource, Track, TrackSource};
 
 const RECOMMENDATION_CACHE_LIMIT: usize = 12;
 const RECOMMENDATION_FETCH_LIMIT: usize = 50;
 const DEFAULT_RECOMMENDATION_QUERY: &str = "music mix";
+const COMMUNITY_PLAYLIST_ENRICH_THREADS: usize = 4;
+const COMMUNITY_PLAYLIST_ENRICH_ENTRIES: &str = "4";
 
 /// Конфигурация cookies для yt-dlp.
 #[derive(Clone, Debug)]
@@ -557,6 +559,249 @@ pub fn search_tracks(
                 .to_owned(),
         );
     }
+    Ok(tracks)
+}
+
+fn value_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    let raw = value.get(key)?;
+    if let Some(number) = raw.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = raw.as_i64() {
+        return (number >= 0).then_some(number as u64);
+    }
+    if let Some(number) = raw.as_f64() {
+        return (number.is_finite() && number >= 0.0).then_some(number.round() as u64);
+    }
+    raw.as_str()?.trim().parse::<u64>().ok()
+}
+
+fn encode_query_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn push_unique_cover(covers: &mut Vec<String>, url: Option<String>) {
+    if covers.len() >= 4 {
+        return;
+    }
+    let Some(url) = url else {
+        return;
+    };
+    let url = url.trim();
+    if url.is_empty() || covers.iter().any(|existing| existing == url) {
+        return;
+    }
+    covers.push(url.to_owned());
+}
+
+fn parse_community_playlists_search(
+    json: &str,
+    limit: usize,
+) -> Result<Vec<CommunityPlaylist>, String> {
+    let response: serde_json::Value = serde_json::from_str(json)
+        .map_err(|err| format!("Не удалось разобрать ответ yt-dlp: {err}"))?;
+    let Some(entries) = response.get("entries").and_then(serde_json::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut playlists = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if !entry.is_object() {
+            continue;
+        }
+        let raw_url = value_string(entry, "url")
+            .or_else(|| value_string(entry, "webpage_url"))
+            .unwrap_or_default();
+        if !(raw_url.contains("list=") || raw_url.contains("/playlist")) {
+            continue;
+        }
+        let Some(id) = value_string(entry, "id") else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            raw_url
+        } else {
+            format!("https://www.youtube.com/playlist?list={id}")
+        };
+        let title =
+            value_string(entry, "title").unwrap_or_else(|| "Playlist".to_owned());
+        let author = value_string(entry, "uploader")
+            .or_else(|| value_string(entry, "channel"))
+            .unwrap_or_else(|| "YouTube".to_owned());
+        let mut cover_urls = Vec::new();
+        push_unique_cover(&mut cover_urls, extract_thumbnail(entry));
+        playlists.push(CommunityPlaylist {
+            id,
+            title,
+            author,
+            source: PlaylistSource::YouTube,
+            url,
+            track_count: value_u64(entry, "playlist_count")
+                .or_else(|| value_u64(entry, "track_count")),
+            views: value_u64(entry, "view_count"),
+            cover_urls,
+        });
+        if playlists.len() >= limit {
+            break;
+        }
+    }
+    Ok(playlists)
+}
+
+fn apply_playlist_detail(playlist: &mut CommunityPlaylist, json: &str) {
+    let Ok(detail) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    if let Some(title) = value_string(&detail, "title") {
+        playlist.title = title;
+    }
+    if let Some(author) = value_string(&detail, "uploader")
+        .or_else(|| value_string(&detail, "channel"))
+    {
+        playlist.author = author;
+    }
+    if let Some(url) = value_string(&detail, "webpage_url") {
+        playlist.url = url;
+    }
+    if let Some(count) = value_u64(&detail, "playlist_count")
+        .or_else(|| value_u64(&detail, "track_count"))
+    {
+        playlist.track_count = Some(count);
+    }
+    if let Some(views) = value_u64(&detail, "view_count") {
+        playlist.views = Some(views);
+    }
+    let mut covers = Vec::new();
+    if let Some(entries) = detail.get("entries").and_then(serde_json::Value::as_array) {
+        for entry in entries {
+            push_unique_cover(&mut covers, extract_thumbnail(entry));
+            if covers.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if covers.is_empty() {
+        push_unique_cover(&mut covers, extract_thumbnail(&detail));
+    }
+    if !covers.is_empty() {
+        playlist.cover_urls = covers;
+    }
+}
+
+fn enrich_community_playlist(
+    mut playlist: CommunityPlaylist,
+    cookies: &YtDlpCookies,
+) -> CommunityPlaylist {
+    let url = playlist.url.clone();
+    if let Ok(json) = run_yt_dlp(
+        cookies,
+        &[
+            "--flat-playlist",
+            "--playlist-end",
+            COMMUNITY_PLAYLIST_ENRICH_ENTRIES,
+            "-J",
+            &url,
+        ],
+    ) {
+        apply_playlist_detail(&mut playlist, &json);
+    }
+    playlist
+}
+
+fn enrich_community_playlists(playlists: &mut [CommunityPlaylist], cookies: &YtDlpCookies) {
+    if playlists.is_empty() {
+        return;
+    }
+    let snapshot = playlists.to_vec();
+    let worker_count = snapshot
+        .len()
+        .min(COMMUNITY_PLAYLIST_ENRICH_THREADS)
+        .max(1);
+    let mut updates = Vec::with_capacity(snapshot.len());
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let snapshot_ref = &snapshot;
+        for worker in 0..worker_count {
+            let tx = tx.clone();
+            let cookies = cookies.clone();
+            scope.spawn(move || {
+                let mut index = worker;
+                while let Some(item) = snapshot_ref.get(index) {
+                    let enriched = enrich_community_playlist(item.clone(), &cookies);
+                    let _ = tx.send((index, enriched));
+                    index += worker_count;
+                }
+            });
+        }
+        drop(tx);
+        while let Ok(update) = rx.recv() {
+            updates.push(update);
+        }
+    });
+    for (index, playlist) in updates {
+        if let Some(slot) = playlists.get_mut(index) {
+            *slot = playlist;
+        }
+    }
+}
+
+/// Ищет публичные плейлисты YouTube и обогащает карточки до 4 обложками.
+pub fn community_playlists(
+    query: &str,
+    limit: usize,
+    cookies: &YtDlpCookies,
+) -> Result<Vec<CommunityPlaylist>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Пустой поисковый запрос".to_owned());
+    }
+    let limit = limit.clamp(1, 16);
+    let search_url = format!(
+        "https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D",
+        encode_query_component(query)
+    );
+    let json = run_yt_dlp(cookies, &["--flat-playlist", "-J", &search_url])
+        .map_err(|err| format!("Ошибка поиска плейлистов YouTube: {err}"))?;
+    let mut playlists = parse_community_playlists_search(&json, limit)
+        .map_err(|err| format!("Ошибка разбора плейлистов YouTube: {err}"))?;
+    if playlists.is_empty() {
+        return Ok(playlists);
+    }
+    enrich_community_playlists(&mut playlists, cookies);
+    Ok(playlists)
+}
+
+/// Лениво загружает список треков внешнего плейлиста через `--flat-playlist`.
+pub fn fetch_playlist_tracks(
+    url: &str,
+    limit: usize,
+    cookies: &YtDlpCookies,
+) -> Result<Vec<Track>, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Не указана ссылка на плейлист".to_owned());
+    }
+    let limit = limit.clamp(1, 100);
+    let end = limit.to_string();
+    let json = run_yt_dlp(
+        cookies,
+        &["--flat-playlist", "--playlist-end", end.as_str(), "-J", url],
+    )
+    .map_err(|err| format!("Не удалось загрузить плейлист YouTube: {err}"))?;
+    let mut tracks = parse_tracks(&json)
+        .map_err(|err| format!("Не удалось разобрать плейлист YouTube: {err}"))?;
+    tracks.truncate(limit);
     Ok(tracks)
 }
 
@@ -1185,6 +1430,48 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].title, "Song");
         assert_eq!(filtered[1].title, "Keep");
+    }
+
+    #[test]
+    fn parses_community_playlist_search_and_detail() {
+        let search_json = r#"{
+            "entries": [
+                {
+                    "id": "PL123",
+                    "title": "Mix",
+                    "uploader": "Author",
+                    "url": "https://www.youtube.com/playlist?list=PL123",
+                    "view_count": 42,
+                    "thumbnails": [{"url": "https://i.ytimg.com/vi/a/hqdefault.jpg"}]
+                },
+                {"id": "vid", "title": "Not a playlist", "url": "https://youtu.be/x"}
+            ]
+        }"#;
+        let mut playlists = parse_community_playlists_search(search_json, 12).unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "PL123");
+        assert_eq!(playlists[0].source, PlaylistSource::YouTube);
+        assert_eq!(playlists[0].views, Some(42));
+        assert_eq!(playlists[0].cover_urls.len(), 1);
+
+        let detail_json = r#"{
+            "title": "Mix Detail",
+            "uploader": "Author 2",
+            "playlist_count": 12,
+            "view_count": 99,
+            "entries": [
+                {"thumbnails": [{"url": "https://i.ytimg.com/vi/a/hq.jpg"}]},
+                {"thumbnails": [{"url": "https://i.ytimg.com/vi/b/hq.jpg"}]},
+                {"thumbnails": [{"url": "https://i.ytimg.com/vi/c/hq.jpg"}]},
+                {"thumbnails": [{"url": "https://i.ytimg.com/vi/d/hq.jpg"}]}
+            ]
+        }"#;
+        apply_playlist_detail(&mut playlists[0], detail_json);
+        assert_eq!(playlists[0].title, "Mix Detail");
+        assert_eq!(playlists[0].author, "Author 2");
+        assert_eq!(playlists[0].track_count, Some(12));
+        assert_eq!(playlists[0].views, Some(99));
+        assert_eq!(playlists[0].cover_urls.len(), 4);
     }
 
     #[test]

@@ -37,6 +37,26 @@ pub struct Track {
     pub cover_url: Option<String>,
 }
 
+/// Источник публичного плейлиста сообщества.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlaylistSource {
+    YouTube,
+    SoundCloud,
+}
+
+/// Карточка публичного плейлиста для полки Community Playlists.
+#[derive(Clone, Debug)]
+pub struct CommunityPlaylist {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub source: PlaylistSource,
+    pub url: String,
+    pub track_count: Option<u64>,
+    pub views: Option<u64>,
+    pub cover_urls: Vec<String>,
+}
+
 /// Активная вкладка приложения.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tab {
