@@ -46,6 +46,16 @@ pub enum AnimationsMode {
     Off,
 }
 
+/// Фильтр источников на вкладке Home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeSourceFilter {
+    #[default]
+    All,
+    YouTube,
+    SoundCloud,
+}
+
 /// Режим передачи cookies для YouTube (значения самих cookies не хранятся).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -119,6 +129,9 @@ pub struct AppConfig {
     /// Левый сайдбар свёрнут (скрыт полностью).
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Выбранный источник на Home (All / YouTube / SoundCloud).
+    #[serde(default)]
+    pub home_source_filter: HomeSourceFilter,
 }
 
 impl Default for AppConfig {
@@ -150,6 +163,7 @@ impl Default for AppConfig {
             show_liked_playlist: true,
             show_cached_playlist: true,
             sidebar_collapsed: false,
+            home_source_filter: HomeSourceFilter::All,
         }
     }
 }
@@ -244,5 +258,12 @@ mod tests {
         let collapsed: AppConfig =
             serde_json::from_str(r#"{"sidebar_collapsed":true}"#).unwrap();
         assert!(collapsed.sidebar_collapsed);
+        assert_eq!(legacy.home_source_filter, HomeSourceFilter::All);
+        let yt_filter: AppConfig =
+            serde_json::from_str(r#"{"home_source_filter":"youtube"}"#).unwrap();
+        assert_eq!(yt_filter.home_source_filter, HomeSourceFilter::YouTube);
+        let sc_filter: AppConfig =
+            serde_json::from_str(r#"{"home_source_filter":"soundcloud"}"#).unwrap();
+        assert_eq!(sc_filter.home_source_filter, HomeSourceFilter::SoundCloud);
     }
 }

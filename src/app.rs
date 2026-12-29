@@ -18,7 +18,8 @@ use crate::audio::{
 };
 use crate::cache;
 use crate::config::{
-    AnimationsMode, AppConfig, YoutubeCookiesMode, MAX_SEARCH_HISTORY, UI_SCALE_OPTIONS,
+    AnimationsMode, AppConfig, HomeSourceFilter, YoutubeCookiesMode, MAX_SEARCH_HISTORY,
+    UI_SCALE_OPTIONS,
 };
 use crate::covers;
 use crate::db;
@@ -5835,13 +5836,20 @@ impl MusicApp {
         let lang = self.config.language;
         let request_id = self.home_search_request_id;
         let now = Instant::now();
+        let source_filter = self.config.home_source_filter;
         let need_sc = matches!(
             self.home_search_category,
             UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+        ) && matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::SoundCloud
         );
         let need_yt = matches!(
             self.home_search_category,
             UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+        ) && matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::YouTube
         );
 
         if need_sc && self.home_sc_fetched_for != Some(request_id) {
@@ -6132,14 +6140,17 @@ impl MusicApp {
 
     fn compute_home_results(&self, query: &str, cache_dir: &Path) -> Vec<Track> {
         let category = self.home_search_category;
+        let source_filter = self.config.home_source_filter;
         let mut scored: Vec<(i32, Track)> = Vec::new();
         let mut seen = HashSet::new();
         let use_song_dedup = category == UnifiedSearchCategory::All;
 
-        if matches!(
-            category,
-            UnifiedSearchCategory::All | UnifiedSearchCategory::Local
-        ) {
+        if source_filter == HomeSourceFilter::All
+            && matches!(
+                category,
+                UnifiedSearchCategory::All | UnifiedSearchCategory::Local
+            )
+        {
             let mut searched_in_db = false;
             if let Some(db) = self.db.as_ref() {
                 match db.search_tracks_fts(query, 500) {
@@ -6172,6 +6183,9 @@ impl MusicApp {
             }
         }
         if matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::SoundCloud
+        ) && matches!(
             category,
             UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
         ) {
@@ -6184,6 +6198,9 @@ impl MusicApp {
             }
         }
         if matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::YouTube
+        ) && matches!(
             category,
             UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
         ) {
@@ -6370,6 +6387,36 @@ impl MusicApp {
             self.start_home_youtube_recommendations(false);
         }
 
+        // Подвкладки источников в шапке Home: All / YouTube / SoundCloud.
+        let filter_theme = self.theme.clone();
+        let mut selected_source_filter = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (filter, id_salt, label) in [
+                (HomeSourceFilter::All, "all", t.all),
+                (HomeSourceFilter::YouTube, "youtube", t.tab_youtube),
+                (HomeSourceFilter::SoundCloud, "soundcloud", t.tab_soundcloud),
+            ] {
+                if home_source_tab(
+                    ui,
+                    &filter_theme,
+                    id_salt,
+                    label,
+                    self.config.home_source_filter == filter,
+                ) {
+                    selected_source_filter = Some(filter);
+                }
+            }
+        });
+        if let Some(filter) = selected_source_filter {
+            if filter != self.config.home_source_filter {
+                self.config.home_source_filter = filter;
+                self.persist_config();
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.add_space(8.0);
+
         let response = tab_search_input(
             ui,
             &home_theme,
@@ -6524,6 +6571,15 @@ impl MusicApp {
         }
 
         let showing_recommendations = self.home_input.trim().is_empty();
+        let source_filter = self.config.home_source_filter;
+        let show_sc_source = matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::SoundCloud
+        );
+        let show_yt_source = matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::YouTube
+        );
         let query = normalize_search_query(&self.home_input);
         let recent_history = if showing_recommendations {
             self.search_history_entries()
@@ -6705,14 +6761,18 @@ impl MusicApp {
         let yt_search_error = self.home_yt_error.clone();
         let sc_searching = self.home_sc_searching;
         let yt_searching = self.home_yt_searching;
-        let search_pending = (matches!(
-            search_category,
-            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
-        ) && sc_searching)
-            || (matches!(
+        let search_pending = (show_sc_source
+            && matches!(
                 search_category,
-                UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
-            ) && yt_searching)
+                UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+            )
+            && sc_searching)
+            || (show_yt_source
+                && matches!(
+                    search_category,
+                    UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+                )
+                && yt_searching)
             || (self.home_search_deadline.is_some() && !query.is_empty());
         let search_status = self.home_status.clone();
         let search_tracks = &self.home_results;
@@ -6739,116 +6799,124 @@ impl MusicApp {
                     );
                     ui.add_space(6.0);
 
-                    ui.add(
-                        Label::new(
-                            RichText::new(t.tab_soundcloud)
-                                .size(14.0)
-                                .strong()
-                                .color(home_theme.text_muted),
-                        )
-                        .selectable(false),
-                    );
-                    ui.add_space(4.0);
-                    if sc_loading && sc_tracks.is_empty() {
+                    if show_sc_source {
                         ui.add(
                             Label::new(
-                                RichText::new(t.loading_online_tracks)
-                                    .size(13.0)
+                                RichText::new(t.tab_soundcloud)
+                                    .size(14.0)
+                                    .strong()
                                     .color(home_theme.text_muted),
                             )
                             .selectable(false),
                         );
-                    } else if let Some(message) =
-                        sc_error.as_deref().filter(|_| sc_tracks.is_empty())
-                    {
-                        ui.add(
-                            Label::new(
-                                RichText::new(short_error_message(message))
-                                    .size(13.0)
-                                    .color(home_theme.text_muted),
-                            )
-                            .selectable(false),
-                        );
-                    } else if sc_tracks.is_empty() {
-                        ui.add(
-                            Label::new(
-                                RichText::new(t.no_online_tracks)
-                                    .size(13.0)
-                                    .color(home_theme.text_muted),
-                            )
-                            .selectable(false),
-                        );
-                    } else {
-                        sc_actions = render_track_list_rows(
-                            ui,
-                            &home_theme,
-                            language,
-                            &mut cover_loader,
-                            sc_tracks,
-                            current_source.as_ref(),
-                            is_playing,
-                        );
+                        ui.add_space(4.0);
+                        if sc_loading && sc_tracks.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t.loading_online_tracks)
+                                        .size(13.0)
+                                        .color(home_theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else if let Some(message) =
+                            sc_error.as_deref().filter(|_| sc_tracks.is_empty())
+                        {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(short_error_message(message))
+                                        .size(13.0)
+                                        .color(home_theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else if sc_tracks.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t.no_online_tracks)
+                                        .size(13.0)
+                                        .color(home_theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else {
+                            sc_actions = render_track_list_rows(
+                                ui,
+                                &home_theme,
+                                language,
+                                &mut cover_loader,
+                                sc_tracks,
+                                current_source.as_ref(),
+                                is_playing,
+                            );
+                        }
                     }
 
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(8.0);
+                    if show_sc_source && show_yt_source {
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                    }
 
-                    ui.add(
-                        Label::new(
-                            RichText::new(t.tab_youtube)
-                                .size(14.0)
-                                .strong()
-                                .color(home_theme.text_muted),
-                        )
-                        .selectable(false),
-                    );
-                    ui.add_space(4.0);
-                    if yt_loading && yt_tracks.is_empty() {
+                    if show_yt_source {
                         ui.add(
                             Label::new(
-                                RichText::new(t.loading_online_tracks)
-                                    .size(13.0)
+                                RichText::new(t.tab_youtube)
+                                    .size(14.0)
+                                    .strong()
                                     .color(home_theme.text_muted),
                             )
                             .selectable(false),
                         );
-                    } else if let Some(message) =
-                        yt_error.as_deref().filter(|_| yt_tracks.is_empty())
-                    {
-                        ui.add(
-                            Label::new(
-                                RichText::new(short_error_message(message))
-                                    .size(13.0)
-                                    .color(home_theme.text_muted),
-                            )
-                            .selectable(false),
-                        );
-                    } else if yt_tracks.is_empty() {
-                        ui.add(
-                            Label::new(
-                                RichText::new(t.no_online_tracks)
-                                    .size(13.0)
-                                    .color(home_theme.text_muted),
-                            )
-                            .selectable(false),
-                        );
-                    } else {
-                        yt_actions = render_track_list_rows(
-                            ui,
-                            &home_theme,
-                            language,
-                            &mut cover_loader,
-                            yt_tracks,
-                            current_source.as_ref(),
-                            is_playing,
-                        );
+                        ui.add_space(4.0);
+                        if yt_loading && yt_tracks.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t.loading_online_tracks)
+                                        .size(13.0)
+                                        .color(home_theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else if let Some(message) =
+                            yt_error.as_deref().filter(|_| yt_tracks.is_empty())
+                        {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(short_error_message(message))
+                                        .size(13.0)
+                                        .color(home_theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else if yt_tracks.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t.no_online_tracks)
+                                        .size(13.0)
+                                        .color(home_theme.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else {
+                            yt_actions = render_track_list_rows(
+                                ui,
+                                &home_theme,
+                                language,
+                                &mut cover_loader,
+                                yt_tracks,
+                                current_source.as_ref(),
+                                is_playing,
+                            );
+                        }
                     }
                 } else {
-                    if matches!(
-                        search_category,
-                        UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
-                    ) {
+                    if show_sc_source
+                        && matches!(
+                            search_category,
+                            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
+                        )
+                    {
                         if let Some(message) = sc_search_error.as_deref().filter(|_| !sc_searching)
                         {
                             search_error_banner(
@@ -6859,10 +6927,12 @@ impl MusicApp {
                             );
                         }
                     }
-                    if matches!(
-                        search_category,
-                        UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
-                    ) {
+                    if show_yt_source
+                        && matches!(
+                            search_category,
+                            UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
+                        )
+                    {
                         if let Some(message) = yt_search_error.as_deref().filter(|_| !yt_searching)
                         {
                             search_error_banner(
@@ -11351,6 +11421,41 @@ fn seek_scrubber(
 }
 
 /// Вкладка-фильтр (категория поиска / источник на странице артиста).
+fn home_source_tab(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    id_salt: &str,
+    label: &str,
+    active: bool,
+) -> bool {
+    let id = ui.id().with(("home_source_tab", id_salt));
+    let active_t = anim_bool(ui.ctx(), id.with("active"), active);
+    let text_color = lerp_color(theme.text_muted, theme.accent, active_t);
+    let fill = lerp_color(Color32::TRANSPARENT, theme.active(), active_t);
+    let stroke = Stroke::new(
+        1.0_f32,
+        lerp_color(theme.border(), theme.accent, active_t * 0.55),
+    );
+    let button = Button::new(RichText::new(label).size(12.0).strong().color(text_color))
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(theme.radius_sm()));
+    let response = ui
+        .add(button)
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if active_t > 0.01 {
+        ui.painter().hline(
+            response.rect.x_range(),
+            response.rect.bottom() - 0.5,
+            Stroke::new(
+                1.0_f32,
+                lerp_color(Color32::TRANSPARENT, theme.accent, active_t),
+            ),
+        );
+    }
+    response.clicked()
+}
+
 fn filter_chip(ui: &mut egui::Ui, theme: &Theme, label: &str, active: bool) -> bool {
     let id = ui.id().with(("filter_chip", label));
     let active_t = anim_bool(ui.ctx(), id.with("active"), active);
