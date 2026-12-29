@@ -4078,13 +4078,17 @@ impl MusicApp {
                 }
                 ui.add_space(8.0);
 
-                // Небольшой баннер ошибки (аудио или сканирования папки).
+                // Баннер ошибки: длинный stderr не должен распирать ширину вкладки.
                 if let Some(message) = self.error.clone() {
-                    let dismissed = Frame::none()
+                    let mut close_error = false;
+                    Frame::none()
                         .fill(theme.active())
+                        .stroke(theme.border_stroke())
                         .rounding(Rounding::same(theme.radius_md()))
                         .inner_margin(Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
+                            let max_width = ui.available_width().max(40.0);
+                            ui.set_max_width(max_width);
                             ui.horizontal(|ui| {
                                 ui.add(
                                     Label::new(
@@ -4095,17 +4099,75 @@ impl MusicApp {
                                     )
                                     .selectable(false),
                                 );
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(message).size(12.5).color(theme.text_primary),
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let close_button = Button::new(
+                                        RichText::new("×")
+                                            .size(14.0)
+                                            .color(theme.text_muted),
                                     )
-                                    .selectable(false),
-                                );
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(theme.radius_sm()));
+                                    if ui
+                                        .add_sized([24.0, 20.0], close_button)
+                                        .on_hover_text(t.close)
+                                        .clicked()
+                                    {
+                                        close_error = true;
+                                    }
+                                });
                             });
-                        })
-                        .response
-                        .clicked();
-                    if dismissed {
+                            let summary = short_error_message(&message);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(summary)
+                                        .size(12.5)
+                                        .color(theme.text_primary),
+                                )
+                                .selectable(false)
+                                .wrap(),
+                            );
+                            let first_line_chars = message
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .count();
+                            let has_details =
+                                message.lines().count() > 1 || first_line_chars > 140;
+                            if has_details {
+                                egui::CollapsingHeader::new(
+                                    RichText::new(t.details)
+                                        .size(12.0)
+                                        .color(theme.text_muted),
+                                )
+                                .id_salt("error_banner_details")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(ui.available_width().max(40.0));
+                                    ScrollArea::vertical()
+                                        .id_salt("error_banner_details_scroll")
+                                        .max_height(180.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(
+                                                ui.available_width().max(40.0),
+                                            );
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&message)
+                                                        .size(11.5)
+                                                        .color(theme.text_muted),
+                                                )
+                                                .selectable(false)
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                            }
+                        });
+                    if close_error {
                         self.error = None;
                     }
                     ui.add_space(12.0);
@@ -7685,11 +7747,13 @@ impl MusicApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
                 self.settings_tab_content(ui);
             });
     }
 
     fn settings_tab_content(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(ui.available_width());
         let language = self.config.language;
         let t = i18n::tr(language);
         let theme_snapshot = self.theme.clone();
@@ -12338,6 +12402,7 @@ fn settings_row<R>(
     label: &str,
     add_control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    ui.set_max_width(ui.available_width());
     let row_width = ui.available_width().max(1.0);
     let spacing = 10.0_f32;
     let min_control = 150.0_f32;
