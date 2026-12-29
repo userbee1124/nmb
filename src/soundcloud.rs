@@ -418,13 +418,53 @@ fn parse_community_playlists(
     Ok(playlists)
 }
 
-/// Ищет публичные плейлисты SoundCloud через публичный API и обложки треков.
+fn merge_community_playlists(
+    lists: Vec<Vec<CommunityPlaylist>>,
+    limit: usize,
+) -> Vec<CommunityPlaylist> {
+    let mut result = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_urls = HashSet::new();
+    let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+    'outer: for index in 0..max_len {
+        for list in &lists {
+            let Some(playlist) = list.get(index) else {
+                continue;
+            };
+            let id_key = playlist.id.to_lowercase();
+            let url_key = playlist.url.to_lowercase();
+            if (!id_key.is_empty() && seen_ids.contains(&id_key))
+                || (!url_key.is_empty() && seen_urls.contains(&url_key))
+            {
+                continue;
+            }
+            if !id_key.is_empty() {
+                seen_ids.insert(id_key);
+            }
+            if !url_key.is_empty() {
+                seen_urls.insert(url_key);
+            }
+            result.push(playlist.clone());
+            if result.len() >= limit {
+                break 'outer;
+            }
+        }
+    }
+    result
+}
+
+/// Ищет публичные плейлисты SoundCloud по списку персональных запросов.
 pub fn community_playlists(
-    query: &str,
+    queries: &[String],
     limit: usize,
 ) -> Result<Vec<CommunityPlaylist>, String> {
-    let query = query.trim();
-    if query.is_empty() {
+    let queries: Vec<&str> = queries
+        .iter()
+        .map(|query| query.trim())
+        .filter(|query| !query.is_empty())
+        .take(5)
+        .collect();
+    if queries.is_empty() {
         return Err("Пустой поисковый запрос".to_owned());
     }
     let limit = limit.clamp(1, 16);
@@ -432,15 +472,37 @@ pub fn community_playlists(
         .map_err(|err| format!("Ошибка SoundCloud: {err}"))?;
     let client_id = extract_client_id(&html)
         .ok_or_else(|| "SoundCloud: не удалось получить client_id".to_owned())?;
-    let url = format!(
-        "{SOUNDCLOUD_PLAYLIST_SEARCH_URL}?q={}&limit={limit}&client_id={}",
-        encode_query_component(query),
-        encode_query_component(&client_id)
-    );
-    let json = http_get_text(&url)
-        .map_err(|err| format!("Ошибка поиска плейлистов SoundCloud: {err}"))?;
-    parse_community_playlists(&json, limit)
-        .map_err(|err| format!("Ошибка разбора плейлистов SoundCloud: {err}"))
+    let mut lists = Vec::new();
+    let mut last_error = None;
+    let mut any_ok = false;
+    for query in queries {
+        let url = format!(
+            "{SOUNDCLOUD_PLAYLIST_SEARCH_URL}?q={}&limit={limit}&client_id={}",
+            encode_query_component(query),
+            encode_query_component(&client_id)
+        );
+        match http_get_text(&url) {
+            Ok(json) => match parse_community_playlists(&json, limit) {
+                Ok(list) => {
+                    any_ok = true;
+                    if !list.is_empty() {
+                        lists.push(list);
+                    }
+                }
+                Err(err) => {
+                    last_error = Some(format!("Ошибка разбора плейлистов SoundCloud: {err}"));
+                }
+            },
+            Err(err) => {
+                last_error = Some(format!("Ошибка поиска плейлистов SoundCloud: {err}"));
+            }
+        }
+    }
+    if !any_ok && lists.is_empty() {
+        return Err(last_error
+            .unwrap_or_else(|| "Плейлисты SoundCloud не найдены".to_owned()));
+    }
+    Ok(merge_community_playlists(lists, limit))
 }
 
 /// Лениво загружает список треков внешнего плейлиста SoundCloud.

@@ -756,25 +756,86 @@ fn enrich_community_playlists(playlists: &mut [CommunityPlaylist], cookies: &YtD
     }
 }
 
-/// Ищет публичные плейлисты YouTube и обогащает карточки до 4 обложками.
+fn merge_community_playlists(
+    lists: Vec<Vec<CommunityPlaylist>>,
+    limit: usize,
+) -> Vec<CommunityPlaylist> {
+    let mut result = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_urls = HashSet::new();
+    let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+    'outer: for index in 0..max_len {
+        for list in &lists {
+            let Some(playlist) = list.get(index) else {
+                continue;
+            };
+            let id_key = playlist.id.to_lowercase();
+            let url_key = playlist.url.to_lowercase();
+            if (!id_key.is_empty() && seen_ids.contains(&id_key))
+                || (!url_key.is_empty() && seen_urls.contains(&url_key))
+            {
+                continue;
+            }
+            if !id_key.is_empty() {
+                seen_ids.insert(id_key);
+            }
+            if !url_key.is_empty() {
+                seen_urls.insert(url_key);
+            }
+            result.push(playlist.clone());
+            if result.len() >= limit {
+                break 'outer;
+            }
+        }
+    }
+    result
+}
+
+/// Ищет публичные плейлисты YouTube по списку персональных запросов.
 pub fn community_playlists(
-    query: &str,
+    queries: &[String],
     limit: usize,
     cookies: &YtDlpCookies,
 ) -> Result<Vec<CommunityPlaylist>, String> {
-    let query = query.trim();
-    if query.is_empty() {
+    let queries: Vec<&str> = queries
+        .iter()
+        .map(|query| query.trim())
+        .filter(|query| !query.is_empty())
+        .take(5)
+        .collect();
+    if queries.is_empty() {
         return Err("Пустой поисковый запрос".to_owned());
     }
     let limit = limit.clamp(1, 16);
-    let search_url = format!(
-        "https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D",
-        encode_query_component(query)
-    );
-    let json = run_yt_dlp(cookies, &["--flat-playlist", "-J", &search_url])
-        .map_err(|err| format!("Ошибка поиска плейлистов YouTube: {err}"))?;
-    let mut playlists = parse_community_playlists_search(&json, limit)
-        .map_err(|err| format!("Ошибка разбора плейлистов YouTube: {err}"))?;
+    let per_query_limit = (limit * 2).clamp(1, 16);
+    let mut lists = Vec::new();
+    let mut last_error = None;
+    for query in queries {
+        let search_url = format!(
+            "https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D",
+            encode_query_component(query)
+        );
+        match run_yt_dlp(cookies, &["--flat-playlist", "-J", &search_url]) {
+            Ok(json) => match parse_community_playlists_search(&json, per_query_limit) {
+                Ok(list) => {
+                    if !list.is_empty() {
+                        lists.push(list);
+                    }
+                }
+                Err(err) => {
+                    last_error = Some(format!("Ошибка разбора плейлистов YouTube: {err}"));
+                }
+            },
+            Err(err) => {
+                last_error = Some(format!("Ошибка поиска плейлистов YouTube: {err}"));
+            }
+        }
+    }
+    if lists.is_empty() {
+        return Err(last_error
+            .unwrap_or_else(|| "Плейлисты YouTube не найдены".to_owned()));
+    }
+    let mut playlists = merge_community_playlists(lists, limit);
     if playlists.is_empty() {
         return Ok(playlists);
     }

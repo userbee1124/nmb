@@ -377,6 +377,31 @@ impl Database {
         Ok(tracks)
     }
 
+    /// Топ артистов по истории прослушиваний для персональных запросов Home.
+    pub fn top_artists(&self, limit: usize) -> Result<Vec<String>, String> {
+        let limit = limit.clamp(1, 5) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT artist
+                 FROM tracks
+                 WHERE play_count > 0 AND TRIM(artist) != ''
+                 GROUP BY LOWER(TRIM(artist))
+                 ORDER BY SUM(play_count) DESC, MAX(last_played_at) DESC,
+                          LOWER(TRIM(artist)) ASC
+                 LIMIT ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![limit], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut artists = Vec::new();
+        for row in rows {
+            artists.push(row.map_err(db_err)?);
+        }
+        Ok(artists)
+    }
+
     pub fn upsert_track(&self, track: &Track, is_cached: bool, now: i64) -> Result<(), String> {
         upsert_track_conn(&self.conn, track, is_cached, now).map_err(db_err)
     }
@@ -925,6 +950,34 @@ mod tests {
         assert_eq!(old_sc.len(), 1);
         assert_eq!(old_sc[0].title, "SC Track");
         assert!(db.long_time_no_see_tracks(None, 10, 10).unwrap().is_empty());
+
+        let top = db.top_artists(5).unwrap();
+        assert_eq!(top, vec!["Artist".to_owned()]);
+    }
+
+    #[test]
+    fn top_artists_orders_by_play_count_and_recency() {
+        let db = Database::open_in_memory().unwrap();
+        let make = |title: &str, artist: &str| {
+            track(
+                title,
+                artist,
+                "",
+                TrackSource::YouTube(format!("{artist}-{title}")),
+            )
+        };
+        db.record_track_played(&make("a1", "Alpha"), true, 100)
+            .unwrap();
+        db.record_track_played(&make("a2", "alpha"), true, 200)
+            .unwrap();
+        db.record_track_played(&make("b1", "Beta"), true, 300)
+            .unwrap();
+        db.record_track_played(&make("c1", "Gamma"), true, 400)
+            .unwrap();
+        let top = db.top_artists(2).unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].to_lowercase(), "alpha");
+        assert_eq!(top[1], "Gamma");
     }
 
     #[test]

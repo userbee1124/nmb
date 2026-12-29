@@ -51,8 +51,8 @@ const HOME_SHELF_LONG_AGO_SECS: i64 = 7 * 24 * 60 * 60;
 const HOME_SHELF_CARD_W: f32 = 132.0;
 const HOME_SHELF_CARD_H: f32 = 176.0;
 const HOME_SHELF_COVER: f32 = 116.0;
-/// Запрос и лимиты полки Community Playlists.
-const COMMUNITY_QUERY: &str = "music mix";
+/// Fallback-запрос и лимиты полки Community Playlists.
+const COMMUNITY_FALLBACK_QUERY: &str = "popular music playlists";
 const COMMUNITY_FETCH_LIMIT: usize = 12;
 const COMMUNITY_SHELF_LIMIT: usize = 12;
 const COMMUNITY_PLAYLIST_TRACK_LIMIT: usize = 100;
@@ -6103,6 +6103,82 @@ impl MusicApp {
         self.home_long_time_no_see = long_time_no_see;
     }
 
+    fn community_seed_artists(&self) -> Vec<String> {
+        let mut artists = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(db) = self.db.as_ref() {
+            match db.top_artists(5) {
+                Ok(top) => {
+                    for artist in top {
+                        push_community_seed_artist(&mut artists, &mut seen, &artist);
+                        if artists.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => eprintln!("[nmb][db] ошибка чтения топ-артистов: {err}"),
+            }
+        }
+        for track in self.liked_tracks.iter().rev() {
+            if artists.len() >= 5 {
+                break;
+            }
+            push_community_seed_artist(&mut artists, &mut seen, &track.artist);
+        }
+        for track in self.history.iter().rev() {
+            if artists.len() >= 5 {
+                break;
+            }
+            push_community_seed_artist(&mut artists, &mut seen, &track.artist);
+        }
+        artists.truncate(5);
+        artists
+    }
+
+    fn community_search_queries(&self) -> Vec<String> {
+        let artists = self.community_seed_artists();
+        if !artists.is_empty() {
+            return artists
+                .into_iter()
+                .enumerate()
+                .map(|(index, artist)| {
+                    if index % 2 == 0 {
+                        format!("{artist} playlist")
+                    } else {
+                        format!("{artist} mix")
+                    }
+                })
+                .collect();
+        }
+        let mut titles = Vec::new();
+        let mut seen = HashSet::new();
+        for track in self
+            .liked_tracks
+            .iter()
+            .rev()
+            .chain(self.history.iter().rev())
+        {
+            if titles.len() >= 5 {
+                break;
+            }
+            let title = track.title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            let key = title.to_lowercase();
+            if seen.insert(key) {
+                titles.push(title.to_owned());
+            }
+        }
+        if titles.is_empty() {
+            return vec![COMMUNITY_FALLBACK_QUERY.to_owned()];
+        }
+        titles
+            .into_iter()
+            .map(|title| format!("{title} playlist"))
+            .collect()
+    }
+
     fn start_community_playlists(&mut self, force: bool) {
         if self.community_playlists_loading && !force {
             return;
@@ -6112,18 +6188,18 @@ impl MusicApp {
         let request_id = self.community_playlists_request_id;
         self.community_playlists_loading = true;
         self.community_playlists_error = None;
+        let queries = self.community_search_queries();
         let cookies = self.yt_cookies();
         let tx = self.community_playlists_tx.clone();
         let repaint = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let mut combined = Vec::new();
             let mut errors = Vec::new();
-            match youtube::community_playlists(COMMUNITY_QUERY, COMMUNITY_FETCH_LIMIT, &cookies)
-            {
+            match youtube::community_playlists(&queries, COMMUNITY_FETCH_LIMIT, &cookies) {
                 Ok(playlists) => combined.extend(playlists),
                 Err(err) => errors.push(err),
             }
-            match soundcloud::community_playlists(COMMUNITY_QUERY, COMMUNITY_FETCH_LIMIT) {
+            match soundcloud::community_playlists(&queries, COMMUNITY_FETCH_LIMIT) {
                 Ok(playlists) => combined.extend(playlists),
                 Err(err) => errors.push(err),
             }
@@ -6155,7 +6231,8 @@ impl MusicApp {
             self.community_playlists_loaded = true;
             match result {
                 Ok(playlists) => {
-                    self.community_playlists = playlists;
+                    self.community_playlists =
+                        dedupe_and_shuffle_community_playlists(playlists);
                     self.community_playlists_error = None;
                 }
                 Err(err) => {
@@ -6172,6 +6249,12 @@ impl MusicApp {
         let filter = self.config.home_source_filter;
         match filter {
             HomeSourceFilter::Local => Vec::new(),
+            HomeSourceFilter::All => self
+                .community_playlists
+                .iter()
+                .take(COMMUNITY_SHELF_LIMIT)
+                .cloned()
+                .collect(),
             HomeSourceFilter::YouTube => self
                 .community_playlists
                 .iter()
@@ -6186,37 +6269,6 @@ impl MusicApp {
                 .take(COMMUNITY_SHELF_LIMIT)
                 .cloned()
                 .collect(),
-            HomeSourceFilter::All => {
-                let yt: Vec<&CommunityPlaylist> = self
-                    .community_playlists
-                    .iter()
-                    .filter(|playlist| playlist.source == PlaylistSource::YouTube)
-                    .collect();
-                let sc: Vec<&CommunityPlaylist> = self
-                    .community_playlists
-                    .iter()
-                    .filter(|playlist| playlist.source == PlaylistSource::SoundCloud)
-                    .collect();
-                let mut merged = Vec::new();
-                let mut yt_index = 0;
-                let mut sc_index = 0;
-                while merged.len() < COMMUNITY_SHELF_LIMIT
-                    && (yt_index < yt.len() || sc_index < sc.len())
-                {
-                    if let Some(playlist) = yt.get(yt_index) {
-                        merged.push((*playlist).clone());
-                        yt_index += 1;
-                    }
-                    if merged.len() >= COMMUNITY_SHELF_LIMIT {
-                        break;
-                    }
-                    if let Some(playlist) = sc.get(sc_index) {
-                        merged.push((*playlist).clone());
-                        sc_index += 1;
-                    }
-                }
-                merged
-            }
         }
     }
 
@@ -10813,12 +10865,78 @@ fn draw_home_shelf_card(
     actions
 }
 
+fn push_community_seed_artist(
+    artists: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    name: &str,
+) {
+    if artists.len() >= 5 {
+        return;
+    }
+    const PLACEHOLDER_ARTISTS: [&str; 4] = [
+        "youtube",
+        "soundcloud",
+        "unknown artist",
+        "неизвестный исполнитель",
+    ];
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = normalize_artist_token(trimmed);
+    if key.is_empty() || PLACEHOLDER_ARTISTS.contains(&key.as_str()) {
+        return;
+    }
+    if seen.insert(key) {
+        artists.push(trimmed.to_owned());
+    }
+}
+
 fn community_playlist_key(playlist: &CommunityPlaylist) -> String {
     let source = match playlist.source {
         PlaylistSource::YouTube => "yt",
         PlaylistSource::SoundCloud => "sc",
     };
     format!("{source}:{}", playlist.id)
+}
+
+fn dedupe_and_shuffle_community_playlists(
+    playlists: Vec<CommunityPlaylist>,
+) -> Vec<CommunityPlaylist> {
+    let mut result = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_urls = HashSet::new();
+    for playlist in playlists {
+        let id_key = playlist.id.to_lowercase();
+        let url_key = playlist.url.to_lowercase();
+        if (!id_key.is_empty() && seen_ids.contains(&id_key))
+            || (!url_key.is_empty() && seen_urls.contains(&url_key))
+        {
+            continue;
+        }
+        if !id_key.is_empty() {
+            seen_ids.insert(id_key);
+        }
+        if !url_key.is_empty() {
+            seen_urls.insert(url_key);
+        }
+        result.push(playlist);
+    }
+    if result.len() > 1 {
+        let mut state = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            ^ 0x9E37_79B9_7F4A_7C15;
+        for i in (1..result.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let j = (state as usize) % (i + 1);
+            result.swap(i, j);
+        }
+    }
+    result
 }
 
 fn community_cover_track(playlist: &CommunityPlaylist, index: usize, url: &str) -> Track {
