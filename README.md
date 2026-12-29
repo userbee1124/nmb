@@ -18,6 +18,10 @@ Screenshots:
 - 🖼️ Album artwork
 - 🎛️ Desktop media controls
 - 🎨 Customizable themes and settings
+- 📥 Cache download progress bar (downloaded/total, MB/s, ETA)
+- 🏠 Home source filters (`All` / `YouTube` / `SoundCloud`, result limit 50)
+- 🎠 `Listen Again` and `Long Time No See` carousels from local SQLite history
+- 🌐 `Community Playlists` shelf personalized by history/likes with 2×2 collage covers
 
 ## Tech Stack
 
@@ -72,6 +76,10 @@ cargo build --release
 - 🖼️ Обложки альбомов
 - 🎛️ Системное управление воспроизведением
 - 🎨 Настраиваемые темы и параметры
+- 📥 Прогресс-бар кэширования (скачано/всего, MB/s, ETA)
+- 🏠 Фильтр источников на `Home` (`All` / `YouTube` / `SoundCloud`, лимит выдачи 50)
+- 🎠 Карусели `Listen Again` и `Long Time No See` на базе локальной истории SQLite
+- 🌐 Полка `Community Playlists` с персонализацией по истории/лайкам и коллажами 2×2
 
 ## Технологический стек
 
