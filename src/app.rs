@@ -7682,15 +7682,11 @@ impl MusicApp {
     }
 
     fn settings_tab_ui(&mut self, ui: &mut egui::Ui) {
-        let theme = self.theme.clone();
-        ui.scope(|ui| {
-            theme.apply_sharp(ui);
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.settings_tab_content(ui);
-                });
-        });
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.settings_tab_content(ui);
+            });
     }
 
     fn settings_tab_content(&mut self, ui: &mut egui::Ui) {
@@ -7790,30 +7786,22 @@ impl MusicApp {
             self.persist_config();
         }
         let mut selected_language = language;
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [260.0, 24.0],
-                Label::new(
-                    RichText::new(t.language)
-                        .size(13.0)
-                        .color(theme.text_primary),
-                )
-                .selectable(false),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.selectable_value(
-                    &mut selected_language,
-                    Language::Ru,
-                    t.language_russian,
-                );
-                ui.selectable_value(
-                    &mut selected_language,
-                    Language::En,
-                    t.language_english,
-                );
-            });
-        });
-        if selected_language != language {
+        let language_text = match selected_language {
+            Language::En => t.language_english,
+            Language::Ru => t.language_russian,
+        };
+        if settings_combo_row(
+            ui,
+            &theme,
+            t.language,
+            "language",
+            language_text,
+            &mut selected_language,
+            |ui, value| {
+                ui.selectable_value(value, Language::En, t.language_english);
+                ui.selectable_value(value, Language::Ru, t.language_russian);
+            },
+        ) {
             new_language = Some(selected_language);
         }
 
@@ -7828,35 +7816,24 @@ impl MusicApp {
         // --- Animations: режим и скорость микро-анимаций ---
         settings_section_header(ui, &theme, t.animations);
         let mut animations_mode = self.config.animations;
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [260.0, 24.0],
-                Label::new(
-                    RichText::new(t.animations)
-                        .size(13.0)
-                        .color(theme.text_primary),
-                )
-                .selectable(false),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.selectable_value(
-                    &mut animations_mode,
-                    AnimationsMode::Off,
-                    t.animations_off,
-                );
-                ui.selectable_value(
-                    &mut animations_mode,
-                    AnimationsMode::Reduced,
-                    t.animations_reduced,
-                );
-                ui.selectable_value(
-                    &mut animations_mode,
-                    AnimationsMode::On,
-                    t.animations_on,
-                );
-            });
-        });
-        if animations_mode != self.config.animations {
+        let animations_text = match animations_mode {
+            AnimationsMode::On => t.animations_on,
+            AnimationsMode::Reduced => t.animations_reduced,
+            AnimationsMode::Off => t.animations_off,
+        };
+        if settings_combo_row(
+            ui,
+            &theme,
+            t.animations,
+            "animations_mode",
+            animations_text,
+            &mut animations_mode,
+            |ui, value| {
+                ui.selectable_value(value, AnimationsMode::On, t.animations_on);
+                ui.selectable_value(value, AnimationsMode::Reduced, t.animations_reduced);
+                ui.selectable_value(value, AnimationsMode::Off, t.animations_off);
+            },
+        ) {
             self.config.animations = animations_mode;
             apply_ui_animations(ui.ctx(), self.config.animations, self.config.animation_speed);
             self.persist_config();
@@ -7876,27 +7853,24 @@ impl MusicApp {
             self.persist_config();
         }
         let mut ui_scale = self.config.ui_scale;
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [260.0, 24.0],
-                Label::new(
-                    RichText::new(t.ui_scale)
-                        .size(13.0)
-                        .color(theme.text_primary),
-                )
-                .selectable(false),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for option in UI_SCALE_OPTIONS.iter().rev().copied() {
+        let ui_scale_text = format!("{}%", (ui_scale * 100.0).round() as i32);
+        if settings_combo_row(
+            ui,
+            &theme,
+            t.ui_scale,
+            "ui_scale",
+            &ui_scale_text,
+            &mut ui_scale,
+            |ui, value| {
+                for option in UI_SCALE_OPTIONS.iter().copied() {
                     ui.selectable_value(
-                        &mut ui_scale,
+                        value,
                         option,
                         format!("{}%", (option * 100.0).round() as i32),
                     );
                 }
-            });
-        });
-        if (ui_scale - self.config.ui_scale).abs() > 0.001 {
+            },
+        ) {
             self.config.ui_scale = ui_scale.clamp(0.8, 1.5);
             ui.ctx().set_zoom_factor(self.config.ui_scale);
             self.persist_config();
@@ -7905,35 +7879,28 @@ impl MusicApp {
         // --- YouTube Cookies: режим и путь/браузер (сами cookies не храним) ---
         settings_section_header(ui, &theme, t.cookies);
         let mut cookies_mode = self.config.cookies_mode;
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [260.0, 24.0],
-                Label::new(
-                    RichText::new(t.cookies)
-                        .size(13.0)
-                        .color(theme.text_primary),
-                )
-                .selectable(false),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let cookies_text = match cookies_mode {
+            YoutubeCookiesMode::Off => t.cookies_mode_off,
+            YoutubeCookiesMode::File => t.cookies_mode_file,
+            YoutubeCookiesMode::Browser => t.cookies_mode_browser,
+        };
+        if settings_combo_row(
+            ui,
+            &theme,
+            t.cookies,
+            "cookies_mode",
+            cookies_text,
+            &mut cookies_mode,
+            |ui, value| {
+                ui.selectable_value(value, YoutubeCookiesMode::Off, t.cookies_mode_off);
+                ui.selectable_value(value, YoutubeCookiesMode::File, t.cookies_mode_file);
                 ui.selectable_value(
-                    &mut cookies_mode,
+                    value,
                     YoutubeCookiesMode::Browser,
                     t.cookies_mode_browser,
                 );
-                ui.selectable_value(
-                    &mut cookies_mode,
-                    YoutubeCookiesMode::File,
-                    t.cookies_mode_file,
-                );
-                ui.selectable_value(
-                    &mut cookies_mode,
-                    YoutubeCookiesMode::Off,
-                    t.cookies_mode_off,
-                );
-            });
-        });
-        if cookies_mode != self.config.cookies_mode {
+            },
+        ) {
             self.config.cookies_mode = cookies_mode;
             self.persist_config();
         }
@@ -7941,26 +7908,13 @@ impl MusicApp {
         let mut cookies_file = self.config.cookies_file.clone().unwrap_or_default();
         let mut cookies_file_changed = false;
         if self.config.cookies_mode == YoutubeCookiesMode::File {
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [260.0, 24.0],
-                    Label::new(
-                        RichText::new(t.cookies_file)
-                            .size(13.0)
-                            .color(theme.text_primary),
-                    )
-                    .selectable(false),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let response = ui.add(
-                        TextEdit::singleline(&mut cookies_file)
-                            .hint_text("/home/user/cookies.txt")
-                            .desired_width(260.0)
-                            .text_color(theme.text_primary),
-                    );
-                    cookies_file_changed = response.changed();
-                });
-            });
+            cookies_file_changed = settings_text_row(
+                ui,
+                &theme,
+                t.cookies_file,
+                "/home/user/cookies.txt",
+                &mut cookies_file,
+            );
             let trimmed = cookies_file.trim();
             let file_exists = !trimmed.is_empty() && std::path::Path::new(trimmed).is_file();
             if !file_exists {
@@ -7987,26 +7941,13 @@ impl MusicApp {
         let mut cookies_browser = self.config.cookies_browser.clone().unwrap_or_default();
         let mut cookies_browser_changed = false;
         if self.config.cookies_mode == YoutubeCookiesMode::Browser {
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [260.0, 24.0],
-                    Label::new(
-                        RichText::new(t.cookies_browser)
-                            .size(13.0)
-                            .color(theme.text_primary),
-                    )
-                    .selectable(false),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let response = ui.add(
-                        TextEdit::singleline(&mut cookies_browser)
-                            .hint_text("firefox / firefox:default")
-                            .desired_width(260.0)
-                            .text_color(theme.text_primary),
-                    );
-                    cookies_browser_changed = response.changed();
-                });
-            });
+            cookies_browser_changed = settings_text_row(
+                ui,
+                &theme,
+                t.cookies_browser,
+                "firefox / firefox:default",
+                &mut cookies_browser,
+            );
         }
         if cookies_browser_changed {
             let trimmed = cookies_browser.trim();
@@ -8054,7 +7995,7 @@ impl MusicApp {
                         .color(if selected { Color32::WHITE } else { theme.text_primary }),
                 )
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::ZERO);
+                .rounding(Rounding::same(theme.radius_sm()));
                 if selected {
                     button = button.fill(theme.accent);
                 } else {
@@ -8095,7 +8036,7 @@ impl MusicApp {
                             .color(if selected { Color32::WHITE } else { theme.text_primary }),
                     )
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::ZERO);
+                    .rounding(Rounding::same(theme.radius_sm()));
                     if selected {
                         button = button.fill(theme.accent);
                     } else {
@@ -8110,7 +8051,7 @@ impl MusicApp {
                             .color(theme.danger),
                     )
                     .stroke(Stroke::NONE)
-                    .rounding(Rounding::ZERO);
+                    .rounding(Rounding::same(theme.radius_sm()));
                     if ui.add(delete_button).clicked() {
                         delete_custom_index = Some(index);
                     }
@@ -8133,7 +8074,7 @@ impl MusicApp {
             Frame::none()
                 .fill(theme.surface)
                 .stroke(theme.border_stroke())
-                .rounding(Rounding::ZERO)
+                .rounding(Rounding::same(theme.radius_md()))
                 .inner_margin(Margin::same(14.0))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing =
@@ -8260,7 +8201,7 @@ impl MusicApp {
                 )
                 .fill(theme.accent)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::ZERO);
+                .rounding(Rounding::same(theme.radius_sm()));
                 if ui.add(save_button).clicked() {
                     save_theme_clicked = true;
                 }
@@ -8271,7 +8212,7 @@ impl MusicApp {
                 )
                 .fill(theme.surface)
                 .stroke(theme.border_stroke())
-                .rounding(Rounding::ZERO);
+                .rounding(Rounding::same(theme.radius_sm()));
                 if ui.add(copy_button).clicked() {
                     copy_json_clicked = true;
                 }
@@ -8293,7 +8234,7 @@ impl MusicApp {
             )
             .fill(theme.surface)
             .stroke(theme.border_stroke())
-            .rounding(Rounding::ZERO);
+            .rounding(Rounding::same(theme.radius_sm()));
             if ui.add(import_button).clicked() {
                 import_json_clicked = true;
             }
@@ -8308,7 +8249,7 @@ impl MusicApp {
                         .color(theme.text_muted),
                 )
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::ZERO),
+                .rounding(Rounding::same(theme.radius_sm())),
             )
             .clicked()
         {
@@ -8442,7 +8383,7 @@ impl MusicApp {
         Frame::none()
             .fill(cache_theme.surface)
             .stroke(cache_theme.border_stroke())
-            .rounding(Rounding::ZERO)
+            .rounding(Rounding::same(cache_theme.radius_md()))
             .inner_margin(Margin::same(14.0))
             .show(ui, |ui| {
                 ui.label(
@@ -8466,7 +8407,7 @@ impl MusicApp {
                 )
                 .fill(cache_theme.danger)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::ZERO);
+                .rounding(Rounding::same(cache_theme.radius_sm()));
                 if ui.add(clear_button).clicked() {
                     clear_cache_clicked = true;
                 }
@@ -12391,28 +12332,101 @@ fn settings_section_header(ui: &mut egui::Ui, theme: &Theme, title: &str) {
     ui.add_space(8.0);
 }
 
+fn settings_row<R>(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    add_control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let row_width = ui.available_width().max(1.0);
+    let spacing = 10.0_f32;
+    let min_control = 150.0_f32;
+    let max_label = (row_width - min_control - spacing).max(60.0);
+    let label_width = (row_width * 0.48).clamp(80.0, 320.0).min(max_label);
+    let control_width = (row_width - label_width - spacing).max(48.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = spacing;
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_width(label_width);
+                ui.add(
+                    Label::new(
+                        RichText::new(label)
+                            .size(13.0)
+                            .color(theme.text_primary),
+                    )
+                    .selectable(false)
+                    .truncate(),
+                );
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(control_width, 24.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.set_width(control_width);
+                add_control(ui)
+            },
+        )
+        .inner
+    })
+    .inner
+}
+
+fn settings_combo_row<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    id_salt: &str,
+    selected_text: &str,
+    value: &mut T,
+    add_options: impl FnOnce(&mut egui::Ui, &mut T),
+) -> bool {
+    let previous = *value;
+    settings_row(ui, theme, label, |ui| {
+        let width = ui.available_width().clamp(90.0, 200.0);
+        egui::ComboBox::from_id_salt(("settings_combo", id_salt))
+            .selected_text(
+                RichText::new(selected_text)
+                    .size(12.5)
+                    .color(theme.text_primary),
+            )
+            .width(width)
+            .show_ui(ui, |ui| {
+                add_options(ui, value);
+            });
+    });
+    *value != previous
+}
+
+fn settings_text_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    hint: &str,
+    value: &mut String,
+) -> bool {
+    settings_row(ui, theme, label, |ui| {
+        let width = ui.available_width().clamp(120.0, 320.0);
+        ui.add(
+            TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(width)
+                .text_color(theme.text_primary),
+        )
+        .changed()
+    })
+}
+
 fn settings_checkbox_row(
     ui: &mut egui::Ui,
     theme: &Theme,
     label: &str,
     value: &mut bool,
 ) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [260.0, 24.0],
-            Label::new(
-                RichText::new(label)
-                    .size(13.0)
-                    .color(theme.text_primary),
-            )
-            .selectable(false),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            changed = ui.checkbox(value, "").changed();
-        });
-    });
-    changed
+    settings_row(ui, theme, label, |ui| ui.checkbox(value, "").changed())
 }
 
 fn settings_slider_row(
@@ -12424,33 +12438,30 @@ fn settings_slider_row(
     max: f32,
     decimals: usize,
 ) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [260.0, 24.0],
-            Label::new(
-                RichText::new(label)
-                    .size(13.0)
-                    .color(theme.text_muted),
-            )
-            .selectable(false),
+    settings_row(ui, theme, label, |ui| {
+        let inner_width = ui.available_width().max(1.0);
+        let gap = ui.spacing().item_spacing.x;
+        let value_width = 46.0_f32;
+        let slider_width = (inner_width - value_width - gap).clamp(48.0, 220.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(value_width, 20.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.set_width(value_width);
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("{:.*}", decimals, *value))
+                            .size(12.5)
+                            .color(theme.text_primary),
+                    )
+                    .selectable(false),
+                );
+            },
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_sized(
-                [52.0, 20.0],
-                Label::new(
-                    RichText::new(format!("{:.*}", decimals, *value))
-                        .size(12.5)
-                        .color(theme.text_primary),
-                )
-                .selectable(false),
-            );
-            let (response, value_changed) =
-                thin_scrubber(ui, theme, value, min, max, 200.0, 20.0);
-            changed = value_changed || response.changed();
-        });
-    });
-    changed
+        let (response, value_changed) =
+            thin_scrubber(ui, theme, value, min, max, slider_width, 20.0);
+        value_changed || response.changed()
+    })
 }
 
 fn track_like_key(track: &Track) -> String {

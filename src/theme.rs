@@ -434,6 +434,7 @@ impl Theme {
     }
 
     /// Делает виджеты текущего `Ui` острыми (без скруглений) — для строгих экранов вроде Settings.
+    #[allow(dead_code)]
     pub fn apply_sharp(&self, ui: &mut egui::Ui) {
         let visuals = ui.visuals_mut();
         visuals.window_rounding = egui::Rounding::ZERO;
