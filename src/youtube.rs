@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use crate::models::{Track, TrackSource};
 
 const RECOMMENDATION_CACHE_LIMIT: usize = 12;
-const RECOMMENDATION_FETCH_LIMIT: usize = 25;
+const RECOMMENDATION_FETCH_LIMIT: usize = 200;
 const DEFAULT_RECOMMENDATION_QUERY: &str = "music mix";
 
 /// Конфигурация cookies для yt-dlp.
@@ -543,7 +543,7 @@ pub fn search_tracks(
     if query.is_empty() {
         return Err("Пустой поисковый запрос".to_owned());
     }
-    let limit = limit.clamp(1, 50);
+    let limit = limit.clamp(1, 500);
     let target = format!("ytsearch{limit}:{query}");
     let json = run_yt_dlp(cookies, &["--flat-playlist", "-J", &target])
         .map_err(|err| format!("Ошибка поиска YouTube (ytsearch): {err}"))?;
@@ -570,7 +570,7 @@ pub fn fetch_related(
     if video_id.is_empty() {
         return Err("Не указан ID видео".to_owned());
     }
-    let limit = limit.clamp(1, 50);
+    let limit = limit.clamp(1, 500);
     let url = format!("https://www.youtube.com/watch?v={video_id}&list=RD{video_id}");
     let json = run_yt_dlp(cookies, &["--flat-playlist", "-J", &url])
         .map_err(|err| format!("Не удалось загрузить похожие треки: {err}"))?;
@@ -735,7 +735,7 @@ pub fn recommendations(
     Ok(filter_recommendation_candidates(
         candidates.unwrap_or_default(),
         exclude_keys,
-        limit.clamp(1, 50),
+        limit.clamp(1, 500),
     ))
 }
 

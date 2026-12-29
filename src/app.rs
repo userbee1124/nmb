@@ -41,7 +41,7 @@ const MAX_ARTIST_ONLINE_CACHE: usize = 24;
 /// Максимум закэшированных текстов песен.
 const MAX_LYRICS_CACHE: usize = 64;
 /// Максимум результатов одного онлайн-поиска.
-const MAX_SEARCH_RESULTS: usize = 30;
+const MAX_SEARCH_RESULTS: usize = 200;
 /// Максимум записей в LRU-кэше онлайн-результатов поиска.
 const SEARCH_CACHE_LIMIT: usize = 32;
 /// TTL кэша онлайн-результатов поиска (fallback без SQLite).
@@ -110,16 +110,6 @@ enum SearchCategory {
     Tracks,
     Artists,
     Playlists,
-}
-
-/// Источник в объединённом поиске на Home.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum UnifiedSearchCategory {
-    #[default]
-    All,
-    Local,
-    SoundCloud,
-    YouTube,
 }
 
 /// Фильтр длительности в объединённом поиске.
@@ -582,7 +572,6 @@ pub struct MusicApp {
     home_results: Vec<Track>,
     home_searching: bool,
     home_status: Option<String>,
-    home_search_category: UnifiedSearchCategory,
     home_duration_filter: SearchDurationFilter,
     home_cached_only: bool,
     home_sort: SearchSort,
@@ -854,7 +843,6 @@ impl MusicApp {
             home_results: Vec::new(),
             home_searching: false,
             home_status: None,
-            home_search_category: UnifiedSearchCategory::All,
             home_duration_filter: SearchDurationFilter::Any,
             home_cached_only: false,
             home_sort: SearchSort::Relevance,
@@ -1591,8 +1579,10 @@ impl MusicApp {
             .online_load_failed
             .to_owned();
         std::thread::spawn(move || {
-            let sc = soundcloud::search_tracks(artist_name.clone(), 20).unwrap_or_default();
-            let yt = youtube::search_tracks(artist_name.clone(), 20, &cookies).unwrap_or_default();
+            let sc = soundcloud::search_tracks(artist_name.clone(), MAX_SEARCH_RESULTS)
+                .unwrap_or_default();
+            let yt = youtube::search_tracks(artist_name.clone(), MAX_SEARCH_RESULTS, &cookies)
+                .unwrap_or_default();
             let soundcloud = sc
                 .into_iter()
                 .map(|track| ArtistOnlineTrack { track, plays: None })
@@ -2281,7 +2271,7 @@ impl MusicApp {
         let cookies = self.yt_cookies();
         let tx = self.yt_search_tx.clone();
         std::thread::spawn(move || {
-            let result = youtube::search_tracks(query, 20, &cookies);
+            let result = youtube::search_tracks(query, MAX_SEARCH_RESULTS, &cookies);
             let _ = tx.send((request_id, result));
         });
     }
@@ -2293,7 +2283,7 @@ impl MusicApp {
         let cookies = self.yt_cookies();
         let tx = self.yt_related_tx.clone();
         std::thread::spawn(move || {
-            let result = youtube::fetch_related(&video_id, 20, &cookies);
+            let result = youtube::fetch_related(&video_id, MAX_SEARCH_RESULTS, &cookies);
             let _ = tx.send((request_id, result));
         });
     }
@@ -2467,7 +2457,7 @@ impl MusicApp {
         self.sc_status = Some(t.status_searching.to_owned());
         let tx = self.sc_search_tx.clone();
         std::thread::spawn(move || {
-            let result = soundcloud::search_tracks(query, 20);
+            let result = soundcloud::search_tracks(query, MAX_SEARCH_RESULTS);
             let _ = tx.send((request_id, result));
         });
     }
@@ -5838,16 +5828,10 @@ impl MusicApp {
         let now = Instant::now();
         let source_filter = self.config.home_source_filter;
         let need_sc = matches!(
-            self.home_search_category,
-            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
-        ) && matches!(
             source_filter,
             HomeSourceFilter::All | HomeSourceFilter::SoundCloud
         );
         let need_yt = matches!(
-            self.home_search_category,
-            UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
-        ) && matches!(
             source_filter,
             HomeSourceFilter::All | HomeSourceFilter::YouTube
         );
@@ -6139,24 +6123,21 @@ impl MusicApp {
     }
 
     fn compute_home_results(&self, query: &str, cache_dir: &Path) -> Vec<Track> {
-        let category = self.home_search_category;
         let source_filter = self.config.home_source_filter;
         let mut scored: Vec<(i32, Track)> = Vec::new();
         let mut seen = HashSet::new();
-        let use_song_dedup = category == UnifiedSearchCategory::All;
+        let use_song_dedup = source_filter == HomeSourceFilter::All;
 
-        if source_filter == HomeSourceFilter::All
-            && matches!(
-                category,
-                UnifiedSearchCategory::All | UnifiedSearchCategory::Local
-            )
-        {
+        if matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::Local
+        ) {
             let mut searched_in_db = false;
             if let Some(db) = self.db.as_ref() {
-                match db.search_tracks_fts(query, 500) {
+                match db.search_tracks_fts(query, 1000) {
                     Ok(tracks) => {
                         for (index, track) in tracks.into_iter().enumerate() {
-                            let score = (500_i64 - index as i64).max(1) as i32;
+                            let score = (1000_i64 - index as i64).max(1) as i32;
                             if use_song_dedup
                                 && !seen.insert(soundcloud::track_dedup_key(&track))
                             {
@@ -6185,9 +6166,6 @@ impl MusicApp {
         if matches!(
             source_filter,
             HomeSourceFilter::All | HomeSourceFilter::SoundCloud
-        ) && matches!(
-            category,
-            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
         ) {
             for track in &self.home_sc_results {
                 let score = score_online_search_track(track, query);
@@ -6200,9 +6178,6 @@ impl MusicApp {
         if matches!(
             source_filter,
             HomeSourceFilter::All | HomeSourceFilter::YouTube
-        ) && matches!(
-            category,
-            UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
         ) {
             for track in &self.home_yt_results {
                 let score = score_online_search_track(track, query);
@@ -6376,6 +6351,19 @@ impl MusicApp {
         home_theme.window_rounding = 0.0;
         let language = self.config.language;
         let t = i18n::tr(language);
+        let source_filter = self.config.home_source_filter;
+        let show_sc_source = matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::SoundCloud
+        );
+        let show_yt_source = matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::YouTube
+        );
+        let show_local_source = matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::Local
+        );
 
         if self.home_input.trim().is_empty()
             && !self.home_recs_loading
@@ -6387,13 +6375,14 @@ impl MusicApp {
             self.start_home_youtube_recommendations(false);
         }
 
-        // Подвкладки источников в шапке Home: All / YouTube / SoundCloud.
+        // Единый ряд подвкладок Home: All / Local / YouTube / SoundCloud.
         let filter_theme = self.theme.clone();
         let mut selected_source_filter = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (filter, id_salt, label) in [
                 (HomeSourceFilter::All, "all", t.all),
+                (HomeSourceFilter::Local, "local", t.tab_local),
                 (HomeSourceFilter::YouTube, "youtube", t.tab_youtube),
                 (HomeSourceFilter::SoundCloud, "soundcloud", t.tab_soundcloud),
             ] {
@@ -6412,6 +6401,13 @@ impl MusicApp {
             if filter != self.config.home_source_filter {
                 self.config.home_source_filter = filter;
                 self.persist_config();
+                if filter == HomeSourceFilter::Local {
+                    self.home_search_deadline = None;
+                } else if self.home_search_deadline.is_none()
+                    && !self.home_input.trim().is_empty()
+                {
+                    self.ensure_home_search_sources(false);
+                }
                 ui.ctx().request_repaint();
             }
         }
@@ -6435,7 +6431,7 @@ impl MusicApp {
         if response.changed() {
             self.reset_home_search();
             if !self.home_input.trim().is_empty()
-                && self.home_search_category != UnifiedSearchCategory::Local
+                && source_filter != HomeSourceFilter::Local
             {
                 let delay = Duration::from_millis(450);
                 self.home_search_deadline = Some(Instant::now() + delay);
@@ -6443,39 +6439,6 @@ impl MusicApp {
             }
         }
         ui.add_space(8.0);
-
-        // Категории объединённого поиска: All / Local / SoundCloud / YouTube.
-        let mut selected_category = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (category, label) in [
-                (UnifiedSearchCategory::All, t.all),
-                (UnifiedSearchCategory::Local, t.tab_local),
-                (UnifiedSearchCategory::SoundCloud, t.tab_soundcloud),
-                (UnifiedSearchCategory::YouTube, t.tab_youtube),
-            ] {
-                if filter_chip(
-                    ui,
-                    &home_theme,
-                    label,
-                    self.home_search_category == category,
-                ) {
-                    selected_category = Some(category);
-                }
-            }
-        });
-        if let Some(category) = selected_category {
-            if category != self.home_search_category {
-                self.home_search_category = category;
-                if category == UnifiedSearchCategory::Local {
-                    self.home_search_deadline = None;
-                } else if self.home_search_deadline.is_none()
-                    && !self.home_input.trim().is_empty()
-                {
-                    self.ensure_home_search_sources(false);
-                }
-            }
-        }
 
         let mut clear_clicked = false;
         let mut refresh_clicked = false;
@@ -6506,14 +6469,8 @@ impl MusicApp {
             if ui.add(refresh_button).clicked() {
                 refresh_clicked = true;
             }
-            let searching = (matches!(
-                self.home_search_category,
-                UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
-            ) && self.home_sc_searching)
-                || (matches!(
-                    self.home_search_category,
-                    UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
-                ) && self.home_yt_searching)
+            let searching = (show_sc_source && self.home_sc_searching)
+                || (show_yt_source && self.home_yt_searching)
                 || (self.home_search_deadline.is_some()
                     && !self.home_input.trim().is_empty());
             if searching {
@@ -6571,15 +6528,6 @@ impl MusicApp {
         }
 
         let showing_recommendations = self.home_input.trim().is_empty();
-        let source_filter = self.config.home_source_filter;
-        let show_sc_source = matches!(
-            source_filter,
-            HomeSourceFilter::All | HomeSourceFilter::SoundCloud
-        );
-        let show_yt_source = matches!(
-            source_filter,
-            HomeSourceFilter::All | HomeSourceFilter::YouTube
-        );
         let query = normalize_search_query(&self.home_input);
         let recent_history = if showing_recommendations {
             self.search_history_entries()
@@ -6636,10 +6584,7 @@ impl MusicApp {
                 }
             });
 
-            if matches!(
-                self.home_search_category,
-                UnifiedSearchCategory::All | UnifiedSearchCategory::Local
-            ) {
+            if show_local_source {
                 self.ensure_local_search_index();
             }
             let cache_dir = self.config.cache_dir();
@@ -6755,24 +6700,13 @@ impl MusicApp {
         let yt_error = self.home_yt_recs_error.clone();
         let sc_tracks = &self.home_recommendations;
         let yt_tracks = &self.home_yt_recommendations;
-        let search_category = self.home_search_category;
-        let show_source_badge = search_category == UnifiedSearchCategory::All;
+        let show_source_badge = source_filter == HomeSourceFilter::All;
         let sc_search_error = self.home_sc_error.clone();
         let yt_search_error = self.home_yt_error.clone();
         let sc_searching = self.home_sc_searching;
         let yt_searching = self.home_yt_searching;
-        let search_pending = (show_sc_source
-            && matches!(
-                search_category,
-                UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
-            )
-            && sc_searching)
-            || (show_yt_source
-                && matches!(
-                    search_category,
-                    UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
-                )
-                && yt_searching)
+        let search_pending = (show_sc_source && sc_searching)
+            || (show_yt_source && yt_searching)
             || (self.home_search_deadline.is_some() && !query.is_empty());
         let search_status = self.home_status.clone();
         let search_tracks = &self.home_results;
@@ -6799,6 +6733,16 @@ impl MusicApp {
                     );
                     ui.add_space(6.0);
 
+                    if source_filter == HomeSourceFilter::Local {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.search_local)
+                                    .size(13.0)
+                                    .color(home_theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
                     if show_sc_source {
                         ui.add(
                             Label::new(
@@ -6910,13 +6854,9 @@ impl MusicApp {
                             );
                         }
                     }
+                    }
                 } else {
-                    if show_sc_source
-                        && matches!(
-                            search_category,
-                            UnifiedSearchCategory::All | UnifiedSearchCategory::SoundCloud
-                        )
-                    {
+                    if show_sc_source {
                         if let Some(message) = sc_search_error.as_deref().filter(|_| !sc_searching)
                         {
                             search_error_banner(
@@ -6927,12 +6867,7 @@ impl MusicApp {
                             );
                         }
                     }
-                    if show_yt_source
-                        && matches!(
-                            search_category,
-                            UnifiedSearchCategory::All | UnifiedSearchCategory::YouTube
-                        )
-                    {
+                    if show_yt_source {
                         if let Some(message) = yt_search_error.as_deref().filter(|_| !yt_searching)
                         {
                             search_error_banner(

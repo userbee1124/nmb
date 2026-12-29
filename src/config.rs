@@ -52,6 +52,7 @@ pub enum AnimationsMode {
 pub enum HomeSourceFilter {
     #[default]
     All,
+    Local,
     YouTube,
     SoundCloud,
 }
@@ -129,7 +130,7 @@ pub struct AppConfig {
     /// Левый сайдбар свёрнут (скрыт полностью).
     #[serde(default)]
     pub sidebar_collapsed: bool,
-    /// Выбранный источник на Home (All / YouTube / SoundCloud).
+    /// Выбранный источник на Home (All / Local / YouTube / SoundCloud).
     #[serde(default)]
     pub home_source_filter: HomeSourceFilter,
 }
@@ -265,5 +266,8 @@ mod tests {
         let sc_filter: AppConfig =
             serde_json::from_str(r#"{"home_source_filter":"soundcloud"}"#).unwrap();
         assert_eq!(sc_filter.home_source_filter, HomeSourceFilter::SoundCloud);
+        let local_filter: AppConfig =
+            serde_json::from_str(r#"{"home_source_filter":"local"}"#).unwrap();
+        assert_eq!(local_filter.home_source_filter, HomeSourceFilter::Local);
     }
 }
