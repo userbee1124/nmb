@@ -43,7 +43,9 @@ const MAX_ARTIST_ONLINE_CACHE: usize = 24;
 /// Максимум закэшированных текстов песен.
 const MAX_LYRICS_CACHE: usize = 64;
 /// Максимум результатов одного онлайн-поиска.
-const MAX_SEARCH_RESULTS: usize = 50;
+const MAX_SEARCH_RESULTS: usize = 75;
+/// Максимум онлайн-плейлистов в объединённом поиске.
+const SEARCH_PLAYLIST_FETCH_LIMIT: usize = 12;
 /// Максимум треков в одной горизонтальной полке Home.
 const HOME_SHELF_LIMIT: usize = 16;
 /// Порог «давно не слушали» для полки Long Time No See (7 дней).
@@ -145,6 +147,34 @@ enum SearchSort {
     DurationDesc,
     TitleAz,
     ArtistAz,
+}
+
+/// Фильтр типа элементов в объединённом поиске.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum HomeSearchFilter {
+    #[default]
+    All,
+    Tracks,
+    Playlists,
+}
+
+/// Плейлист в объединённой выдаче поиска.
+#[derive(Clone, Debug)]
+enum SearchPlaylist {
+    Community(CommunityPlaylist),
+    Local {
+        id: String,
+        name: String,
+        track_count: usize,
+        cover_track: Option<Track>,
+    },
+}
+
+/// Элемент объединённой выдачи поиска.
+#[derive(Clone, Debug)]
+enum SearchItem {
+    Track(Track),
+    Playlist(SearchPlaylist),
 }
 
 const SYSTEM_LIKED_PLAYLIST_ID: &str = "system:liked";
@@ -585,9 +615,10 @@ pub struct MusicApp {
 
     // --- Home (SoundCloud): поиск и рекомендации ---
     home_input: String,
-    home_results: Vec<Track>,
+    home_results: Vec<SearchItem>,
     home_searching: bool,
     home_status: Option<String>,
+    home_search_filter: HomeSearchFilter,
     home_duration_filter: SearchDurationFilter,
     home_cached_only: bool,
     home_sort: SearchSort,
@@ -605,6 +636,11 @@ pub struct MusicApp {
     home_yt_fetched_for: Option<u64>,
     home_yt_search_tx: Sender<(u64, Result<Vec<Track>, String>)>,
     home_yt_search_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+    home_yt_playlists: Vec<CommunityPlaylist>,
+    home_yt_playlists_searching: bool,
+    home_yt_playlists_fetched_for: Option<u64>,
+    home_yt_playlists_tx: Sender<(u64, Result<Vec<CommunityPlaylist>, String>)>,
+    home_yt_playlists_rx: Receiver<(u64, Result<Vec<CommunityPlaylist>, String>)>,
     search_online_cache: SearchOnlineCache,
     local_search_index: Vec<LocalSearchEntry>,
     local_search_index_fingerprint: Option<u64>,
@@ -732,6 +768,7 @@ impl MusicApp {
         let (sc_cache_tx, sc_cache_rx) = mpsc::channel();
         let (home_search_tx, home_search_rx) = mpsc::channel();
         let (home_yt_search_tx, home_yt_search_rx) = mpsc::channel();
+        let (home_yt_playlists_tx, home_yt_playlists_rx) = mpsc::channel();
         let (home_recs_tx, home_recs_rx) = mpsc::channel();
         let (home_yt_recs_tx, home_yt_recs_rx) = mpsc::channel();
         let (community_playlists_tx, community_playlists_rx) = mpsc::channel();
@@ -881,6 +918,7 @@ impl MusicApp {
             home_results: Vec::new(),
             home_searching: false,
             home_status: None,
+            home_search_filter: HomeSearchFilter::All,
             home_duration_filter: SearchDurationFilter::Any,
             home_cached_only: false,
             home_sort: SearchSort::Relevance,
@@ -898,6 +936,11 @@ impl MusicApp {
             home_yt_fetched_for: None,
             home_yt_search_tx,
             home_yt_search_rx,
+            home_yt_playlists: Vec::new(),
+            home_yt_playlists_searching: false,
+            home_yt_playlists_fetched_for: None,
+            home_yt_playlists_tx,
+            home_yt_playlists_rx,
             search_online_cache: SearchOnlineCache::default(),
             local_search_index: Vec::new(),
             local_search_index_fingerprint: None,
@@ -1946,7 +1989,7 @@ impl MusicApp {
                 } else if self.home_input.trim().is_empty() {
                     self.home_recommendations.clone()
                 } else {
-                    self.home_results.clone()
+                    self.home_search_tracks()
                 }
             }
             Tab::YouTube => self.yt_results.clone(),
@@ -2621,7 +2664,7 @@ impl MusicApp {
             } else if self.home_input.trim().is_empty() {
                 self.home_recommendations.clone()
             } else {
-                self.home_results.clone()
+                self.home_search_tracks()
             }),
             Tab::YouTube => Some(self.yt_results.clone()),
             Tab::SoundCloud => Some(self.sc_results.clone()),
@@ -6073,7 +6116,7 @@ impl MusicApp {
             let tracks = match list {
                 HomeListKind::SoundCloudRecs => self.home_recommendations.clone(),
                 HomeListKind::YouTubeRecs => self.home_yt_recommendations.clone(),
-                HomeListKind::Search => self.home_results.clone(),
+                HomeListKind::Search => self.home_search_tracks(),
                 HomeListKind::ListenAgain => self.home_listen_again.clone(),
                 HomeListKind::LongTimeNoSee => self.home_long_time_no_see.clone(),
             };
@@ -6096,7 +6139,10 @@ impl MusicApp {
         match list {
             HomeListKind::SoundCloudRecs => self.home_recommendations.get(index).cloned(),
             HomeListKind::YouTubeRecs => self.home_yt_recommendations.get(index).cloned(),
-            HomeListKind::Search => self.home_results.get(index).cloned(),
+            HomeListKind::Search => {
+                let tracks = self.home_search_tracks();
+                tracks.get(index).cloned()
+            }
             HomeListKind::ListenAgain => self.home_listen_again.get(index).cloned(),
             HomeListKind::LongTimeNoSee => self.home_long_time_no_see.get(index).cloned(),
         }
@@ -6334,6 +6380,23 @@ impl MusicApp {
         }
     }
 
+    fn open_search_playlist(&mut self, playlist: SearchPlaylist, ctx: &egui::Context) {
+        match playlist {
+            SearchPlaylist::Community(playlist) => {
+                self.open_community_playlist(playlist, ctx);
+            }
+            SearchPlaylist::Local { id, .. } => {
+                self.active_community_playlist = None;
+                self.switch_tab(Tab::Playlists);
+                self.selected_playlist_id = Some(id);
+                self.playlist_rename_input = None;
+                self.playlist_status = None;
+                self.playlist_open_started = Some(Instant::now());
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn open_community_playlist(&mut self, playlist: CommunityPlaylist, ctx: &egui::Context) {
         let key = community_playlist_key(&playlist);
         let changed = self.community_playlist_tracks_key.as_deref() != Some(key.as_str());
@@ -6431,8 +6494,11 @@ impl MusicApp {
         self.home_yt_error = None;
         self.home_sc_fetched_for = None;
         self.home_yt_fetched_for = None;
+        self.home_yt_playlists_searching = false;
+        self.home_yt_playlists_fetched_for = None;
         self.home_sc_results.clear();
         self.home_yt_results.clear();
+        self.home_yt_playlists.clear();
         self.home_results.clear();
         self.home_status = None;
     }
@@ -6451,13 +6517,16 @@ impl MusicApp {
         self.home_search_request_id = self.home_search_request_id.wrapping_add(1);
         self.home_sc_results.clear();
         self.home_yt_results.clear();
+        self.home_yt_playlists.clear();
         self.home_results.clear();
         self.home_sc_error = None;
         self.home_yt_error = None;
         self.home_sc_searching = false;
         self.home_yt_searching = false;
+        self.home_yt_playlists_searching = false;
         self.home_sc_fetched_for = None;
         self.home_yt_fetched_for = None;
+        self.home_yt_playlists_fetched_for = None;
         self.home_status = None;
         self.ensure_home_search_sources(force_refresh);
     }
@@ -6554,7 +6623,31 @@ impl MusicApp {
             }
         }
 
-        self.home_searching = self.home_sc_searching || self.home_yt_searching;
+        if need_yt && self.home_yt_playlists_fetched_for != Some(request_id) {
+            self.home_yt_playlists.clear();
+            self.home_yt_playlists_searching = false;
+            self.home_yt_playlists_fetched_for = Some(request_id);
+            if youtube::is_yt_dlp_available() {
+                self.home_yt_playlists_searching = true;
+                let search_query = self.home_input.trim().to_owned();
+                let cookies = self.yt_cookies();
+                let tx = self.home_yt_playlists_tx.clone();
+                let repaint = self.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let result = youtube::search_playlists(
+                        &search_query,
+                        SEARCH_PLAYLIST_FETCH_LIMIT,
+                        &cookies,
+                    );
+                    let _ = tx.send((request_id, result));
+                    repaint.request_repaint();
+                });
+                self.egui_ctx.request_repaint();
+            }
+        }
+
+        self.home_searching =
+            self.home_sc_searching || self.home_yt_searching || self.home_yt_playlists_searching;
     }
 
     fn online_source_key(source: u8) -> &'static str {
@@ -6782,10 +6875,11 @@ impl MusicApp {
         ) {
             let mut searched_in_db = false;
             if let Some(db) = self.db.as_ref() {
-                match db.search_tracks_fts(query, 50) {
+                match db.search_tracks_fts(query, MAX_SEARCH_RESULTS) {
                     Ok(tracks) => {
                         for (index, track) in tracks.into_iter().enumerate() {
-                            let score = (50_i64 - index as i64).max(1) as i32;
+                            let score =
+                                (MAX_SEARCH_RESULTS as i64 - index as i64).max(1) as i32;
                             if use_song_dedup
                                 && !seen.insert(soundcloud::track_dedup_key(&track))
                             {
@@ -6904,7 +6998,113 @@ impl MusicApp {
             }
         }
 
-        scored.into_iter().map(|(_, track)| track).collect()
+        scored
+            .into_iter()
+            .take(MAX_SEARCH_RESULTS)
+            .map(|(_, track)| track)
+            .collect()
+    }
+
+    fn compute_home_playlist_results(&self, query: &str) -> Vec<SearchPlaylist> {
+        let source_filter = self.config.home_source_filter;
+        let query = normalize_search_query(query);
+        let mut playlists = Vec::new();
+        if matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::Local
+        ) {
+            let mut local: Vec<(i32, SearchPlaylist)> = self
+                .playlists
+                .iter()
+                .filter_map(|playlist| {
+                    let score = score_playlist_title(&playlist.name, &query);
+                    (score > 0).then(|| {
+                        (
+                            score,
+                            SearchPlaylist::Local {
+                                id: playlist.id.clone(),
+                                name: playlist.name.clone(),
+                                track_count: playlist.tracks.len(),
+                                cover_track: playlist.tracks.first().cloned(),
+                            },
+                        )
+                    })
+                })
+                .collect();
+            local.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then_with(|| playlist_title(&left.1).cmp(playlist_title(&right.1)))
+            });
+            playlists.extend(local.into_iter().map(|(_, playlist)| playlist));
+        }
+        if matches!(
+            source_filter,
+            HomeSourceFilter::All | HomeSourceFilter::YouTube
+        ) {
+            playlists.extend(
+                self.home_yt_playlists
+                    .iter()
+                    .cloned()
+                    .map(SearchPlaylist::Community),
+            );
+        }
+        playlists.truncate(MAX_SEARCH_RESULTS);
+        playlists
+    }
+
+    fn compute_search_items(
+        &self,
+        query: &str,
+        cache_dir: &Path,
+    ) -> Vec<SearchItem> {
+        let tracks = self.compute_home_results(query, cache_dir);
+        let playlists = self.compute_home_playlist_results(query);
+        let mut items = Vec::with_capacity(MAX_SEARCH_RESULTS);
+        match self.home_search_filter {
+            HomeSearchFilter::All => {
+                for playlist in playlists {
+                    if items.len() >= MAX_SEARCH_RESULTS {
+                        break;
+                    }
+                    items.push(SearchItem::Playlist(playlist));
+                }
+                for track in tracks {
+                    if items.len() >= MAX_SEARCH_RESULTS {
+                        break;
+                    }
+                    items.push(SearchItem::Track(track));
+                }
+            }
+            HomeSearchFilter::Tracks => {
+                items.extend(
+                    tracks
+                        .into_iter()
+                        .take(MAX_SEARCH_RESULTS)
+                        .map(SearchItem::Track),
+                );
+            }
+            HomeSearchFilter::Playlists => {
+                items.extend(
+                    playlists
+                        .into_iter()
+                        .take(MAX_SEARCH_RESULTS)
+                        .map(SearchItem::Playlist),
+                );
+            }
+        }
+        items
+    }
+
+    fn home_search_tracks(&self) -> Vec<Track> {
+        self.home_results
+            .iter()
+            .filter_map(|item| match item {
+                SearchItem::Track(track) => Some(track.clone()),
+                SearchItem::Playlist(_) => None,
+            })
+            .collect()
     }
 
     fn drain_home_events(&mut self, ctx: &egui::Context) {
@@ -6967,7 +7167,29 @@ impl MusicApp {
                     self.home_yt_error = Some(message);
                 }
             }
-            self.home_searching = self.home_sc_searching || self.home_yt_searching;
+            self.home_searching = self.home_sc_searching
+                || self.home_yt_searching
+                || self.home_yt_playlists_searching;
+        }
+        while let Ok((request_id, result)) = self.home_yt_playlists_rx.try_recv() {
+            if request_id != self.home_search_request_id {
+                continue;
+            }
+            received = true;
+            self.home_yt_playlists_searching = false;
+            match result {
+                Ok(playlists) => {
+                    self.home_yt_playlists = playlists;
+                    self.home_yt_playlists.truncate(SEARCH_PLAYLIST_FETCH_LIMIT);
+                }
+                Err(message) => {
+                    eprintln!("[nmb][yt] поиск плейлистов: {message}");
+                    self.home_yt_playlists.clear();
+                }
+            }
+            self.home_searching = self.home_sc_searching
+                || self.home_yt_searching
+                || self.home_yt_playlists_searching;
         }
         while let Ok((request_id, result)) = self.home_yt_recs_rx.try_recv() {
             if request_id != self.home_yt_recs_request_id {
@@ -7119,6 +7341,7 @@ impl MusicApp {
             }
             let searching = (show_sc_source && self.home_sc_searching)
                 || (show_yt_source && self.home_yt_searching)
+                || (show_yt_source && self.home_yt_playlists_searching)
                 || (self.home_search_deadline.is_some()
                     && !self.home_input.trim().is_empty());
             if searching {
@@ -7197,6 +7420,23 @@ impl MusicApp {
 
         if !showing_recommendations {
             ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (filter, label) in [
+                    (HomeSearchFilter::All, t.all),
+                    (HomeSearchFilter::Tracks, t.tracks),
+                    (HomeSearchFilter::Playlists, t.playlists),
+                ] {
+                    if filter_chip(
+                        ui,
+                        &home_theme,
+                        label,
+                        self.home_search_filter == filter,
+                    ) {
+                        self.home_search_filter = filter;
+                    }
+                }
+            });
             // Компактная панель фильтров: длительность + только кэш.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -7244,8 +7484,8 @@ impl MusicApp {
                 self.ensure_local_search_index();
             }
             let cache_dir = self.config.cache_dir();
-            let display_tracks = self.compute_home_results(&query, &cache_dir);
-            self.home_results = display_tracks;
+            let display_items = self.compute_search_items(&query, &cache_dir);
+            self.home_results = display_items;
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let count_label = t
@@ -7328,6 +7568,7 @@ impl MusicApp {
         }
 
         if reset_filters_clicked {
+            self.home_search_filter = HomeSearchFilter::All;
             self.home_duration_filter = SearchDurationFilter::Any;
             self.home_cached_only = false;
             self.home_sort = SearchSort::Relevance;
@@ -7378,11 +7619,15 @@ impl MusicApp {
         let yt_search_error = self.home_yt_error.clone();
         let sc_searching = self.home_sc_searching;
         let yt_searching = self.home_yt_searching;
+        let playlists_searching =
+            show_yt_source && self.home_yt_playlists_searching;
         let search_pending = (show_sc_source && sc_searching)
             || (show_yt_source && yt_searching)
+            || playlists_searching
             || (self.home_search_deadline.is_some() && !query.is_empty());
         let search_status = self.home_status.clone();
-        let search_tracks = &self.home_results;
+        let search_items = &self.home_results;
+        let mut search_open_playlist: Option<SearchPlaylist> = None;
         let mut cover_loader = PlaylistCoverLoader {
             cache_dir: &cache_dir,
             art_cache: &self.art_cache,
@@ -7595,7 +7840,7 @@ impl MusicApp {
                             );
                         }
                     }
-                    if search_tracks.is_empty() {
+                    if search_items.is_empty() {
                         let message = if search_pending {
                             t.status_searching
                         } else if let Some(status) =
@@ -7614,16 +7859,20 @@ impl MusicApp {
                             .selectable(false),
                         );
                     } else {
-                        search_actions = render_search_rows(
+                        let (actions, open_playlist) = render_search_items(
                             ui,
                             &home_theme,
                             language,
                             &mut cover_loader,
-                            search_tracks,
+                            search_items,
                             current_source.as_ref(),
                             is_playing,
                             show_source_badge,
                         );
+                        search_actions = actions;
+                        if open_playlist.is_some() {
+                            search_open_playlist = open_playlist;
+                        }
                     }
                 }
             });
@@ -7637,6 +7886,9 @@ impl MusicApp {
         self.dispatch_home_row_actions(ui.ctx(), sc_actions, HomeListKind::SoundCloudRecs);
         self.dispatch_home_row_actions(ui.ctx(), yt_actions, HomeListKind::YouTubeRecs);
         self.dispatch_home_row_actions(ui.ctx(), search_actions, HomeListKind::Search);
+        if let Some(playlist) = search_open_playlist {
+            self.open_search_playlist(playlist, ui.ctx());
+        }
         if community_retry {
             self.start_community_playlists(true);
         }
@@ -10564,6 +10816,341 @@ fn render_search_rows(
         flags,
         0..len,
     )
+}
+
+fn playlist_title(playlist: &SearchPlaylist) -> &str {
+    match playlist {
+        SearchPlaylist::Community(playlist) => playlist.title.as_str(),
+        SearchPlaylist::Local { name, .. } => name.as_str(),
+    }
+}
+
+fn playlist_author(playlist: &SearchPlaylist) -> Option<&str> {
+    match playlist {
+        SearchPlaylist::Community(playlist) => Some(playlist.author.as_str()),
+        SearchPlaylist::Local { .. } => None,
+    }
+}
+
+fn playlist_track_count(playlist: &SearchPlaylist) -> Option<u64> {
+    match playlist {
+        SearchPlaylist::Community(playlist) => playlist.track_count,
+        SearchPlaylist::Local { track_count, .. } => Some(*track_count as u64),
+    }
+}
+
+fn playlist_source_label(playlist: &SearchPlaylist, t: &i18n::Strings) -> &'static str {
+    match playlist {
+        SearchPlaylist::Community(playlist) => match playlist.source {
+            PlaylistSource::YouTube => t.tab_youtube,
+            PlaylistSource::SoundCloud => t.tab_soundcloud,
+        },
+        SearchPlaylist::Local { .. } => t.tab_local,
+    }
+}
+
+fn score_playlist_title(title: &str, query: &str) -> i32 {
+    if query.is_empty() {
+        return 0;
+    }
+    let title = title.to_lowercase();
+    let score = search_field_rank(&title, query, 100, 70, 45, 20);
+    if score > 0 {
+        return score;
+    }
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| title.contains(token) || fuzzy_subsequence(&title, token))
+    {
+        10 + tokens.len() as i32 * 2
+    } else {
+        0
+    }
+}
+
+/// Строки объединённого поиска: треки и плейлисты в одной сетке.
+#[allow(clippy::too_many_arguments)]
+fn render_search_items(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    items: &[SearchItem],
+    current_source: Option<&TrackSource>,
+    is_playing: bool,
+    show_source_badge: bool,
+) -> (RowActions, Option<SearchPlaylist>) {
+    let flags = TrackRowFlags {
+        show_cover: true,
+        allow_drag: false,
+        show_cache_action: true,
+        show_reorder_buttons: false,
+        show_source_badge,
+    };
+    let track_len = items
+        .iter()
+        .filter(|item| matches!(item, SearchItem::Track(_)))
+        .count();
+    let mut actions = RowActions::default();
+    let mut open_playlist = None;
+    let mut track_index = 0usize;
+    for (row_index, item) in items.iter().enumerate() {
+        match item {
+            SearchItem::Track(track) => {
+                let selected =
+                    current_source.is_some_and(|source| source == &track.source);
+                let cached = cache::is_track_cached(cover_loader.cache_dir, track);
+                let cover = cover_loader.cover_for(track);
+                let row_actions = draw_track_row(
+                    ui,
+                    theme,
+                    language,
+                    track,
+                    track_index,
+                    track_len,
+                    selected,
+                    is_playing,
+                    cached,
+                    cover.as_ref(),
+                    flags,
+                );
+                merge_row_actions(&mut actions, row_actions);
+                track_index += 1;
+            }
+            SearchItem::Playlist(playlist) => {
+                if draw_search_playlist_row(
+                    ui,
+                    theme,
+                    language,
+                    cover_loader,
+                    playlist,
+                    row_index,
+                ) {
+                    open_playlist = Some(playlist.clone());
+                }
+            }
+        }
+    }
+    (actions, open_playlist)
+}
+
+fn draw_search_playlist_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    language: Language,
+    cover_loader: &mut PlaylistCoverLoader<'_>,
+    playlist: &SearchPlaylist,
+    row_index: usize,
+) -> bool {
+    let t = i18n::tr(language);
+    let row_id = ui.id().with((
+        "search_playlist_row",
+        row_index,
+        playlist_title(playlist),
+    ));
+    let row_height = 44.0_f32;
+    let row_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(ui.available_width(), row_height),
+    );
+    let hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pos| row_rect.contains(pos));
+    let hover_t = anim_bool(ui.ctx(), row_id.with("hover"), hovered);
+    let row_fill = lerp_color(Color32::TRANSPARENT, theme.hover(), hover_t * 0.45);
+    let response = ui
+        .interact(row_rect, row_id.with("row_click"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+        Frame::none()
+            .fill(row_fill)
+            .rounding(Rounding::same(theme.radius_md()))
+            .inner_margin(Margin::symmetric(10.0, 5.0))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 34.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let spacing = 5.0_f32;
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        let row_width = ui.available_width();
+                        let number_col_w = 20.0_f32;
+                        let cover_col_w = 28.0_f32;
+                        let duration_col_w = 38.0_f32;
+                        let menu_col_w = 24.0_f32;
+                        let left_w = number_col_w + spacing + cover_col_w;
+                        let right_w = duration_col_w + spacing + menu_col_w;
+                        let title_w =
+                            (row_width - left_w - right_w - spacing * 2.0).max(0.0);
+                        let text_h = stacked_text_height(ui, 14.0, 11.5, 1.0);
+
+                        ui.add_sized(
+                            [number_col_w, 34.0],
+                            Label::new(
+                                RichText::new("≡")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                        let (cover_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(cover_col_w, cover_col_w),
+                            Sense::hover(),
+                        );
+                        match playlist {
+                            SearchPlaylist::Community(playlist) => {
+                                let covers =
+                                    community_cover_textures(playlist, cover_loader);
+                                paint_community_collage(
+                                    ui,
+                                    cover_rect,
+                                    &covers,
+                                    theme,
+                                    &artist_initials(&playlist.title),
+                                );
+                            }
+                            SearchPlaylist::Local { cover_track, .. } => {
+                                let cover = cover_track
+                                    .as_ref()
+                                    .and_then(|track| cover_loader.cover_for(track));
+                                paint_sharp_cover_rect(
+                                    ui,
+                                    cover_rect,
+                                    cover.as_ref(),
+                                    theme,
+                                    "♪",
+                                    11.0,
+                                );
+                            }
+                        }
+
+                        if title_w > 0.5 {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(title_w, text_h),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(title_w);
+                                    ui.set_clip_rect(
+                                        ui.max_rect().intersect(ui.clip_rect()),
+                                    );
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(playlist_title(playlist))
+                                                .size(14.0)
+                                                .color(theme.text_primary),
+                                        )
+                                        .selectable(false)
+                                        .truncate(),
+                                    );
+                                    let mut meta = String::new();
+                                    if let Some(author) = playlist_author(playlist)
+                                        .map(str::trim)
+                                        .filter(|author| !author.is_empty())
+                                    {
+                                        meta.push_str(author);
+                                        meta.push_str(" · ");
+                                    }
+                                    if let Some(count) = playlist_track_count(playlist) {
+                                        meta.push_str(
+                                            &t.tracks_count
+                                                .replace("{count}", &count.to_string()),
+                                        );
+                                        meta.push_str(" · ");
+                                    }
+                                    meta.push_str(playlist_source_label(playlist, &t));
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(title_w, 14.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.set_clip_rect(
+                                                ui.max_rect().intersect(ui.clip_rect()),
+                                            );
+                                            Frame::none()
+                                                .fill(theme.active())
+                                                .rounding(Rounding::same(
+                                                    theme.radius_sm(),
+                                                ))
+                                                .inner_margin(Margin::symmetric(
+                                                    4.0, 1.0,
+                                                ))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        Label::new(
+                                                            RichText::new(
+                                                                t.playlist_badge,
+                                                            )
+                                                            .size(9.5)
+                                                            .strong()
+                                                            .color(theme.text_muted),
+                                                        )
+                                                        .selectable(false)
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            let remaining = ui.available_width().max(0.0);
+                                            if remaining > 0.5 {
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(remaining, 14.0),
+                                                    Layout::left_to_right(
+                                                        Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.set_width(remaining);
+                                                        ui.set_clip_rect(
+                                                            ui.max_rect()
+                                                                .intersect(
+                                                                    ui.clip_rect(),
+                                                                ),
+                                                        );
+                                                        ui.add(
+                                                            Label::new(
+                                                                RichText::new(meta)
+                                                                    .size(11.5)
+                                                                    .color(
+                                                                        theme.text_muted,
+                                                                    ),
+                                                            )
+                                                            .selectable(false)
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        } else {
+                            ui.allocate_space(egui::vec2(0.0, text_h));
+                        }
+
+                        ui.add_sized(
+                            [duration_col_w, 24.0],
+                            Label::new(
+                                RichText::new("›")
+                                    .size(15.0)
+                                    .color(theme.text_muted),
+                            )
+                            .selectable(false),
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(menu_col_w, 24.0),
+                            Layout::right_to_left(Align::Center),
+                            |_ui| {},
+                        );
+                    },
+                );
+            });
+    });
+    ui.advance_cursor_after_rect(row_rect);
+    response.clicked() || response.double_clicked()
 }
 
 fn render_soundcloud_rows(

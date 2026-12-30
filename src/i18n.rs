@@ -55,6 +55,7 @@ pub struct Strings {
     pub remove_from_cache: &'static str,
     pub remove_from_playlist: &'static str,
     pub cached_badge: &'static str,
+    pub playlist_badge: &'static str,
     pub clear_all_cache: &'static str,
     pub clear_youtube_cache: &'static str,
     pub create_playlist: &'static str,
@@ -331,6 +332,7 @@ static EN: Strings = Strings {
     remove_from_cache: "Remove from cache",
     remove_from_playlist: "Remove from playlist",
     cached_badge: "× cache",
+    playlist_badge: "Playlist",
     clear_all_cache: "Clear all cache",
     clear_youtube_cache: "Clear YouTube cache",
     create_playlist: "Create playlist",
@@ -537,6 +539,7 @@ static RU: Strings = Strings {
     remove_from_cache: "Удалить из кэша",
     remove_from_playlist: "Удалить из плейлиста",
     cached_badge: "× кэш",
+    playlist_badge: "Плейлист",
     clear_all_cache: "Очистить весь кэш",
     clear_youtube_cache: "Очистить кэш YouTube",
     create_playlist: "Создать плейлист",
@@ -788,6 +791,7 @@ mod tests {
             assert!(!t.nothing_found.is_empty());
             assert!(!t.online_load_failed.is_empty());
             assert!(!t.tab_home.is_empty());
+            assert!(!t.playlist_badge.is_empty());
             assert!(!t.search_home.is_empty());
             assert!(!t.refresh.is_empty());
             assert!(!t.recommendations.is_empty());

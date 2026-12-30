@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use crate::models::{CommunityPlaylist, PlaylistSource, Track, TrackSource};
 
 const RECOMMENDATION_CACHE_LIMIT: usize = 12;
-const RECOMMENDATION_FETCH_LIMIT: usize = 50;
+const RECOMMENDATION_FETCH_LIMIT: usize = 75;
 const DEFAULT_RECOMMENDATION_QUERY: &str = "music mix";
 const COMMUNITY_PLAYLIST_ENRICH_THREADS: usize = 4;
 const COMMUNITY_PLAYLIST_ENRICH_ENTRIES: &str = "4";
@@ -545,7 +545,7 @@ pub fn search_tracks(
     if query.is_empty() {
         return Err("Пустой поисковый запрос".to_owned());
     }
-    let limit = limit.clamp(1, 50);
+    let limit = limit.clamp(1, 75);
     let target = format!("ytsearch{limit}:{query}");
     let json = run_yt_dlp(cookies, &["--flat-playlist", "-J", &target])
         .map_err(|err| format!("Ошибка поиска YouTube (ytsearch): {err}"))?;
@@ -791,6 +791,28 @@ fn merge_community_playlists(
     result
 }
 
+/// Ищет публичные плейлисты YouTube одним запросом через `--flat-playlist`
+/// (без обогащения и скачивания треков).
+pub fn search_playlists(
+    query: &str,
+    limit: usize,
+    cookies: &YtDlpCookies,
+) -> Result<Vec<CommunityPlaylist>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Пустой поисковый запрос".to_owned());
+    }
+    let limit = limit.clamp(1, 50);
+    let search_url = format!(
+        "https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D",
+        encode_query_component(query)
+    );
+    let json = run_yt_dlp(cookies, &["--flat-playlist", "-J", &search_url])
+        .map_err(|err| format!("Ошибка поиска плейлистов YouTube: {err}"))?;
+    parse_community_playlists_search(&json, limit)
+        .map_err(|err| format!("Ошибка разбора плейлистов YouTube: {err}"))
+}
+
 /// Ищет публичные плейлисты YouTube по списку персональных запросов.
 pub fn community_playlists(
     queries: &[String],
@@ -876,7 +898,7 @@ pub fn fetch_related(
     if video_id.is_empty() {
         return Err("Не указан ID видео".to_owned());
     }
-    let limit = limit.clamp(1, 50);
+    let limit = limit.clamp(1, 75);
     let url = format!("https://www.youtube.com/watch?v={video_id}&list=RD{video_id}");
     let json = run_yt_dlp(cookies, &["--flat-playlist", "-J", &url])
         .map_err(|err| format!("Не удалось загрузить похожие треки: {err}"))?;
@@ -1041,7 +1063,7 @@ pub fn recommendations(
     Ok(filter_recommendation_candidates(
         candidates.unwrap_or_default(),
         exclude_keys,
-        limit.clamp(1, 50),
+        limit.clamp(1, 75),
     ))
 }
 
