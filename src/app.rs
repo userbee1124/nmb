@@ -678,6 +678,8 @@ pub struct MusicApp {
     community_playlist_tracks_request_id: u64,
     community_playlist_tracks_tx: Sender<(u64, Result<Vec<Track>, String>)>,
     community_playlist_tracks_rx: Receiver<(u64, Result<Vec<Track>, String>)>,
+    saved_external_playlist_tracks_tx: Sender<(String, Result<Vec<Track>, String>)>,
+    saved_external_playlist_tracks_rx: Receiver<(String, Result<Vec<Track>, String>)>,
 
     // --- Онлайн-данные артиста ---
     artist_online_cache: HashMap<String, ArtistOnlineData>,
@@ -773,6 +775,8 @@ impl MusicApp {
         let (home_yt_recs_tx, home_yt_recs_rx) = mpsc::channel();
         let (community_playlists_tx, community_playlists_rx) = mpsc::channel();
         let (community_playlist_tracks_tx, community_playlist_tracks_rx) = mpsc::channel();
+        let (saved_external_playlist_tracks_tx, saved_external_playlist_tracks_rx) =
+            mpsc::channel();
         let (local_scan_tx, local_scan_rx) = mpsc::channel();
         let (cover_tx, cover_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
@@ -978,6 +982,8 @@ impl MusicApp {
             community_playlist_tracks_request_id: 0,
             community_playlist_tracks_tx,
             community_playlist_tracks_rx,
+            saved_external_playlist_tracks_tx,
+            saved_external_playlist_tracks_rx,
             yt_input: String::new(),
             yt_results: Vec::new(),
             yt_related: Vec::new(),
@@ -4751,6 +4757,8 @@ impl MusicApp {
         let mut back_clicked = false;
         let mut retry_clicked = false;
         let mut play_all_clicked = false;
+        let mut save_clicked = false;
+        let playlist_saved = self.is_playlist_saved(&playlist);
         let mut actions = RowActions::default();
         let mut cover_loader = PlaylistCoverLoader {
             cache_dir: &cache_dir,
@@ -4830,20 +4838,45 @@ impl MusicApp {
                             )
                             .selectable(false),
                         );
-                        let play_all_button = Button::new(
-                            RichText::new(t.play_all)
-                                .size(13.0)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(theme.accent)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(theme.radius_sm()));
-                        if ui
-                            .add_enabled(!tracks.is_empty(), play_all_button)
-                            .clicked()
-                        {
-                            play_all_clicked = true;
-                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let play_all_button = Button::new(
+                                RichText::new(t.play_all)
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme.accent)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            if ui
+                                .add_enabled(!tracks.is_empty(), play_all_button)
+                                .clicked()
+                            {
+                                play_all_clicked = true;
+                            }
+                            let save_label = if playlist_saved {
+                                t.saved
+                            } else {
+                                t.save_to_library
+                            };
+                            let save_color = if playlist_saved {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            };
+                            let save_button = Button::new(
+                                RichText::new(save_label).size(13.0).color(save_color),
+                            )
+                            .fill(theme.surface)
+                            .stroke(theme.border_stroke())
+                            .rounding(Rounding::same(theme.radius_sm()));
+                            if ui
+                                .add_enabled(!playlist_saved, save_button)
+                                .clicked()
+                            {
+                                save_clicked = true;
+                            }
+                        });
                     });
                 });
                 ui.add_space(4.0);
@@ -4895,6 +4928,9 @@ impl MusicApp {
                 }
             });
 
+        if save_clicked {
+            self.save_external_playlist(&playlist);
+        }
         if back_clicked {
             self.active_community_playlist = None;
             return;
@@ -6394,6 +6430,99 @@ impl MusicApp {
                 self.playlist_open_started = Some(Instant::now());
                 ctx.request_repaint();
             }
+        }
+    }
+
+    fn is_playlist_saved(&self, playlist: &CommunityPlaylist) -> bool {
+        let marker = external_playlist_marker(playlist);
+        self.playlists
+            .iter()
+            .any(|saved| saved.description == marker)
+    }
+
+    fn save_external_playlist(&mut self, playlist: &CommunityPlaylist) {
+        if self.is_playlist_saved(playlist) {
+            return;
+        }
+        let key = community_playlist_key(playlist);
+        let loaded_tracks = if self.community_playlist_tracks_key.as_deref() == Some(key.as_str()) {
+            self.community_playlist_tracks.clone()
+        } else {
+            Vec::new()
+        };
+        let title = playlist.title.trim();
+        let name = if title.is_empty() {
+            i18n::tr(self.config.language).playlists.to_owned()
+        } else {
+            title.to_owned()
+        };
+        let id = self.new_playlist_id();
+        self.playlists.push(Playlist {
+            id: id.clone(),
+            name,
+            tracks: loaded_tracks.clone(),
+            description: external_playlist_marker(playlist),
+            cover_path: playlist.cover_urls.first().cloned(),
+        });
+        self.save_playlists();
+        if loaded_tracks.is_empty() {
+            self.fetch_saved_external_playlist_tracks(&id, playlist);
+        }
+        self.egui_ctx.request_repaint();
+    }
+
+    fn fetch_saved_external_playlist_tracks(
+        &mut self,
+        playlist_id: &str,
+        playlist: &CommunityPlaylist,
+    ) {
+        let playlist_id = playlist_id.to_owned();
+        let url = playlist.url.clone();
+        let source = playlist.source;
+        let cookies = self.yt_cookies();
+        let tx = self.saved_external_playlist_tracks_tx.clone();
+        let repaint = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let result = match source {
+                PlaylistSource::YouTube => youtube::fetch_playlist_tracks(
+                    &url,
+                    COMMUNITY_PLAYLIST_TRACK_LIMIT,
+                    &cookies,
+                ),
+                PlaylistSource::SoundCloud => {
+                    soundcloud::fetch_playlist_tracks(&url, COMMUNITY_PLAYLIST_TRACK_LIMIT)
+                }
+            };
+            let _ = tx.send((playlist_id, result));
+            repaint.request_repaint();
+        });
+    }
+
+    fn drain_saved_external_playlist_tracks(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        while let Ok((playlist_id, result)) = self.saved_external_playlist_tracks_rx.try_recv() {
+            match result {
+                Ok(tracks) if !tracks.is_empty() => {
+                    if let Some(playlist) = self
+                        .playlists
+                        .iter_mut()
+                        .find(|playlist| playlist.id == playlist_id)
+                    {
+                        if playlist.tracks.is_empty() {
+                            playlist.tracks = tracks;
+                            changed = true;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("[nmb][playlist] не удалось догрузить треки: {err}");
+                }
+            }
+        }
+        if changed {
+            self.save_playlists();
+            ctx.request_repaint();
         }
     }
 
@@ -11492,6 +11621,20 @@ fn community_playlist_key(playlist: &CommunityPlaylist) -> String {
     format!("{source}:{}", playlist.id)
 }
 
+fn external_playlist_marker(playlist: &CommunityPlaylist) -> String {
+    let source = match playlist.source {
+        PlaylistSource::YouTube => "yt",
+        PlaylistSource::SoundCloud => "sc",
+    };
+    let id = playlist.id.trim();
+    let key = if id.is_empty() {
+        playlist.url.trim()
+    } else {
+        id
+    };
+    format!("external:{source}:{key}")
+}
+
 fn dedupe_and_shuffle_community_playlists(
     playlists: Vec<CommunityPlaylist>,
 ) -> Vec<CommunityPlaylist> {
@@ -12346,6 +12489,7 @@ impl eframe::App for MusicApp {
         self.drain_home_events(ctx);
         self.drain_community_playlists(ctx);
         self.drain_community_playlist_tracks(ctx);
+        self.drain_saved_external_playlist_tracks(ctx);
         self.drain_lyrics_events(ctx);
         self.drain_art(ctx);
         self.drain_artist_online(ctx);

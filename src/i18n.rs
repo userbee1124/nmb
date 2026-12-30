@@ -61,6 +61,8 @@ pub struct Strings {
     pub create_playlist: &'static str,
     pub back: &'static str,
     pub play_all: &'static str,
+    pub save_to_library: &'static str,
+    pub saved: &'static str,
     pub tracks_count: &'static str,
     pub save: &'static str,
     pub rename: &'static str,
@@ -338,6 +340,8 @@ static EN: Strings = Strings {
     create_playlist: "Create playlist",
     back: "← Back",
     play_all: "Play All",
+    save_to_library: "Save to library",
+    saved: "Saved",
     tracks_count: "{count} tracks",
     save: "Save",
     rename: "Rename",
@@ -545,6 +549,8 @@ static RU: Strings = Strings {
     create_playlist: "Создать плейлист",
     back: "← Назад",
     play_all: "Играть всё",
+    save_to_library: "Сохранить в библиотеку",
+    saved: "Сохранено",
     tracks_count: "{count} треков",
     save: "Сохранить",
     rename: "Переименовать",
@@ -734,6 +740,8 @@ mod tests {
             assert!(!t.tab_local.is_empty());
             assert!(!t.status_stop_track_first.is_empty());
             assert!(!t.clear_all_cache.is_empty());
+            assert!(!t.save_to_library.is_empty());
+            assert!(!t.saved.is_empty());
             assert!(!t.language.is_empty());
         }
         assert_eq!(tr(Language::En).tab_local, "Local");
