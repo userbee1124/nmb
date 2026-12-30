@@ -1,8 +1,0 @@
-[Desktop Entry]
-Name=NMB
-Comment=Lightweight desktop music player
-Exec=nmb
-Icon=io.github.userbee1124.nmb
-Terminal=false
-Type=Application
-Categories=AudioVideo;Audio;Player;

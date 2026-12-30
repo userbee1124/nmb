@@ -59,14 +59,15 @@ cargo build --release
 ./target/release/nmb
 ```
 
-### Flatpak (local build)
+### AppImage (local build)
 
-Nix flakes and Cachix packaging were removed. Build locally with `flatpak-builder`:
+Nix flakes and Cachix packaging were removed. Run one command (requires `appimagetool` or `linuxdeploy`; `yt-dlp` must be installed in the system for online streaming):
 
 ```bash
-flatpak-builder --user --install --force-clean --install-deps-from=flathub build-flatpak packaging/flatpak/io.github.userbee1124.nmb.yml
-flatpak run io.github.userbee1124.nmb
+./packaging/appimage/build.sh
 ```
+
+Output: `dist/nmb-x86_64.AppImage`. If `appimagetool` is missing, the script prints the download hint.
 
 
 # NMB — Русская версия
@@ -126,11 +127,12 @@ cargo build --release
 ./target/release/nmb
 ```
 
-### Flatpak (локальная сборка)
+### AppImage (локальная сборка)
 
-Nix flakes и Cachix удалены. Локальная сборка через `flatpak-builder`:
+Nix flakes и Cachix удалены. Сборка одной командой (нужен `appimagetool` или `linuxdeploy`; для онлайн-стриминга `yt-dlp` должен быть установлен в системе):
 
 ```bash
-flatpak-builder --user --install --force-clean --install-deps-from=flathub build-flatpak packaging/flatpak/io.github.userbee1124.nmb.yml
-flatpak run io.github.userbee1124.nmb
+./packaging/appimage/build.sh
 ```
+
+Результат: `dist/nmb-x86_64.AppImage`. Если `appimagetool` не найден, скрипт выведет подсказку со ссылкой на скачивание.
