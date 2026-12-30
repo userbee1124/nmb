@@ -1,0 +1,36 @@
+app-id: io.github.userbee1124.nmb
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: nmb
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=pulseaudio
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=xdg-music:ro
+
+modules:
+  - name: nmb
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/nmb/cargo
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/nmb /app/bin/nmb
+      - install -Dm644 packaging/flatpak/io.github.userbee1124.nmb.desktop /app/share/applications/io.github.userbee1124.nmb.desktop
+      - install -Dm644 packaging/flatpak/io.github.userbee1124.nmb.svg /app/share/icons/hicolor/scalable/apps/io.github.userbee1124.nmb.svg
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - release
+          - .git

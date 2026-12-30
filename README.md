@@ -59,6 +59,15 @@ cargo build --release
 ./target/release/nmb
 ```
 
+### Flatpak (local build)
+
+Nix flakes and Cachix packaging were removed. Build locally with `flatpak-builder`:
+
+```bash
+flatpak-builder --user --install --force-clean --install-deps-from=flathub build-flatpak packaging/flatpak/io.github.userbee1124.nmb.yml
+flatpak run io.github.userbee1124.nmb
+```
+
 
 # NMB — Русская версия
 
@@ -115,4 +124,13 @@ cargo build --release
 
 ```bash
 ./target/release/nmb
+```
+
+### Flatpak (локальная сборка)
+
+Nix flakes и Cachix удалены. Локальная сборка через `flatpak-builder`:
+
+```bash
+flatpak-builder --user --install --force-clean --install-deps-from=flathub build-flatpak packaging/flatpak/io.github.userbee1124.nmb.yml
+flatpak run io.github.userbee1124.nmb
 ```
